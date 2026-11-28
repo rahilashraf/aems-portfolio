@@ -178,8 +178,8 @@ PNPM := cd $(FRONTEND) && pnpm
 fe-install: ## Install frontend dependencies from the lockfile (strict peer dependencies)
 	$(PNPM) install --frozen-lockfile
 
-fe-dev: ## Run the Next.js dev server with the review routes (/dev/ui, /dev/shell)
-	cd $(FRONTEND) && AEMS_ENABLE_DEV_ROUTES=true pnpm dev
+fe-dev: ## Next.js dev server with the review routes, proxying /api/v1 to the compose backend
+	cd $(FRONTEND) && AEMS_ENABLE_DEV_ROUTES=true AEMS_API_ORIGIN=http://localhost:8000 pnpm dev
 
 fe-lint: ## Prettier check and ESLint (zero warnings)
 	$(PNPM) format:check
@@ -191,12 +191,24 @@ fe-typecheck: ## Strict TypeScript
 fe-test: ## Unit and component tests with coverage gates
 	$(PNPM) test:coverage
 
-fe-build: ## Production build (review routes disabled)
-	$(PNPM) build
+fe-build: ## Production build (review routes disabled; placeholder https API origin)
+	cd $(FRONTEND) && AEMS_API_ORIGIN=https://api.aems.invalid pnpm build
 
-fe-browser: ## Build with review routes and run the Playwright suite (set SCREENSHOTS=1 to capture)
-	cd $(FRONTEND) && AEMS_ENABLE_DEV_ROUTES=true pnpm build
-	cd $(FRONTEND) && E2E_DEV_ROUTES=true pnpm test:browser
+E2E_ENV := AEMS_API_ORIGIN=http://localhost:18000 E2E_BACKEND=true E2E_DEV_ROUTES=true
+
+fe-e2e-up: ## Start and seed the real-backend E2E stack (PostgreSQL, Django, Mailpit on 15432/18000/18025)
+	$(FRONTEND)/e2e/stack/stack.sh up 0
+	cd $(FRONTEND) && node e2e/stack/seed.ts
+
+fe-e2e-down: ## Stop the E2E stack and delete its data volumes
+	$(FRONTEND)/e2e/stack/stack.sh down
+
+fe-browser: fe-e2e-up ## Real-backend Playwright suite, both proxy-trust phases (SCREENSHOTS=1 to capture)
+	cd $(FRONTEND) && $(E2E_ENV) AEMS_ENABLE_DEV_ROUTES=true pnpm build
+	cd $(FRONTEND) && $(E2E_ENV) E2E_PHASE=untrusted pnpm test:browser --project=proxy
+	$(FRONTEND)/e2e/stack/stack.sh trust 1
+	cd $(FRONTEND) && $(E2E_ENV) E2E_PHASE=trusted pnpm test:browser
+	$(FRONTEND)/e2e/stack/stack.sh down
 
 fe-audit: ## Dependency vulnerability audit
 	$(PNPM) audit --prod --audit-level=moderate
