@@ -6,6 +6,8 @@ repos:
       - id: trailing-whitespace
       - id: end-of-file-fixer
       - id: check-yaml
+        # Compose's `!reset` tag is not plain YAML; `docker compose config` validates this file.
+        exclude: ^frontend/e2e/stack/compose\.e2e\.yml$
       - id: check-toml
       - id: check-merge-conflict
       - id: check-added-large-files
