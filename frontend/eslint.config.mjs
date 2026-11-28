@@ -15,6 +15,7 @@ const config = [
       "coverage/**",
       "playwright-report/**",
       "test-results/**",
+      "e2e/.state/**",
       "next-env.d.ts",
     ],
   },
@@ -24,6 +25,11 @@ const config = [
       "@typescript-eslint/consistent-type-imports": ["error", { fixStyle: "inline-type-imports" }],
       "no-console": ["error", { allow: ["warn", "error"] }],
     },
+  },
+  {
+    // Playwright fixtures receive a `use` callback; it is not React's `use` hook.
+    files: ["e2e/**"],
+    rules: { "react-hooks/rules-of-hooks": "off" },
   },
 ];
 
