@@ -12,6 +12,9 @@ const nextConfig: NextConfig = {
   // runtime environment of `next start` (a non-secret boolean).
   env: { AEMS_DEV_ROUTES_BUILD: env.AEMS_ENABLE_DEV_ROUTES ? "true" : "false" },
   poweredByHeader: false,
+  // API paths keep their trailing slash (Django routes end in "/"): no 308 to the slash-less URL.
+  // Page URLs are canonicalised in src/proxy.ts instead.
+  skipTrailingSlashRedirect: true,
   async headers() {
     const headers = [...SECURITY_HEADERS];
     if (env.NODE_ENV === "production") headers.push(HSTS_HEADER);
