@@ -34,6 +34,13 @@ import { RENEW_BEFORE_EXPIRY_MS, tokenStore } from "./token-store";
  *
  * On session end the access token, every cached query and the user are dropped, and the other
  * tabs are told to do the same.
+ *
+ * Session generations (FE1B-001): bootstrap starts a new generation (`tokenStore.invalidate()`)
+ * and session end closes it. Every refresh, bootstrap step and API request records the generation
+ * it started in and discards its result if that generation is over, so work still in flight when
+ * a session ends can never restore a token, the authenticated state or cached data, and a new
+ * session never accepts a result that belongs to the previous one. An ended session makes no
+ * further refresh requests until a new bootstrap.
  */
 export type SessionState =
   | { status: "bootstrapping" }
@@ -71,16 +78,21 @@ export function SessionProvider({
   const [attempt, setAttempt] = useState(0);
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const channel = useRef<SessionChannel | null>(null);
+  /** True from session end until the next bootstrap: no refresh may revive the session. */
+  const ended = useRef(false);
 
   const clearTimer = useCallback(() => {
     if (timer.current) clearTimeout(timer.current);
     timer.current = null;
   }, []);
 
-  /** Drop everything this tab knows about the session. */
+  /** Drop everything this tab knows about the session and close its generation. */
   const drop = useCallback(() => {
+    ended.current = true;
     clearTimer();
-    tokenStore.clear();
+    tokenStore.invalidate();
+    // Abort in-flight queries before removing them, so no late response is stored or shown.
+    void queryClient.cancelQueries();
     queryClient.clear();
     setState({ status: "unauthenticated" });
   }, [clearTimer, queryClient]);
@@ -111,7 +123,12 @@ export function SessionProvider({
   );
 
   const refresh = useCallback(async (): Promise<string | null> => {
-    const result = await coordinator().refresh();
+    if (ended.current) return null; // an ended session is never revived by a refresh
+    const epoch = tokenStore.epoch();
+    const result = await coordinator().refresh(epoch);
+    // The session ended or restarted while rotating: the result belongs to the old generation.
+    // (The rotated refresh cookie stays valid; only this access token is discarded.)
+    if (tokenStore.epoch() !== epoch) return null;
     if (!result) {
       end();
       return null;
@@ -128,6 +145,7 @@ export function SessionProvider({
   // The API client reaches the session only through this bridge.
   useEffect(() => {
     setAuthBridge({
+      epoch: () => tokenStore.epoch(),
       accessToken: () => {
         const token = tokenStore.get();
         return token && token.expiresAt > Date.now() ? token.value : null;
@@ -163,28 +181,34 @@ export function SessionProvider({
     };
   }, [drop, refresh, clearTimer]);
 
-  // Bootstrap: restore the session from the refresh cookie, then load the user.
+  // Bootstrap: start a new session generation, restore it from the refresh cookie, then load the
+  // user. Every step is discarded if the generation ends meanwhile (session end, unmount or retry).
   useEffect(() => {
-    let cancelled = false;
+    ended.current = false;
+    const epoch = tokenStore.invalidate();
+    const stale = () => tokenStore.epoch() !== epoch;
     void (async () => {
       try {
         const token = await refresh();
-        if (!token || cancelled) return;
-        const user = await queryClient.fetchQuery({
-          queryKey: queryKeys.currentUser(),
-          queryFn: ({ signal }) => getCurrentUser(signal),
-        });
-        if (!cancelled) setState({ status: "authenticated", user });
+        if (!token || stale()) return;
+        const user = await getCurrentUser();
+        if (stale()) return;
+        queryClient.setQueryData(queryKeys.currentUser(), user);
+        setState({ status: "authenticated", user });
       } catch (error) {
         // Network, server or contract failure: the session may still be valid, so offer a retry
-        // instead of signing the user out.
-        if (!cancelled) setState({ status: "error", error });
+        // instead of signing the user out. A stale generation reports nothing.
+        if (!stale()) setState({ status: "error", error });
       }
     })();
     return () => {
-      cancelled = true;
+      // Unmounted (or bootstrapping again): close this generation without announcing an end.
+      if (!stale()) {
+        clearTimer();
+        tokenStore.invalidate();
+      }
     };
-  }, [attempt, refresh, queryClient]);
+  }, [attempt, refresh, queryClient, clearTimer]);
 
   const value = useMemo<SessionContextValue>(
     () => ({

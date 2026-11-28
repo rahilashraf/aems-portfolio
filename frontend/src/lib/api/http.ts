@@ -1,6 +1,6 @@
 import { type z } from "zod";
 
-import { ApiContractError, NetworkError, apiErrorFromResponse } from "./errors";
+import { ApiContractError, NetworkError, SessionEndedError, apiErrorFromResponse } from "./errors";
 
 /**
  * Centralised API client (ADR-0020 part 2).
@@ -10,14 +10,19 @@ import { ApiContractError, NetworkError, apiErrorFromResponse } from "./errors";
  * - Authenticated calls take the access token from the in-memory session (never from storage).
  *   On a 401 the session refreshes once and the call is retried once; a second 401 ends the
  *   session.
+ * - If the session ends (or a new one starts) while an authenticated call is in flight, its
+ *   result is discarded with SessionEndedError, so nothing from the old session is returned,
+ *   cached or retried (FE1B-001).
  * - Errors are `ApiError` (Problem Details), `ApiContractError` or `NetworkError`.
  * - Cancellation: an `AbortSignal` is passed through (TanStack Query supplies one per query).
  */
 
 export interface AuthBridge {
+  /** Current session generation; a request whose generation ends mid-flight is discarded. */
+  epoch(): number;
   /** Current access token, or null when there is none. */
   accessToken(): string | null;
-  /** Refresh the session (single-flight); resolves to the new token or null when it ended. */
+  /** Refresh the session (single-flight); resolves to the new token, or null when it ended. */
   refresh(): Promise<string | null>;
   /** The API rejected a freshly refreshed token: end the session. */
   sessionRejected(): void;
@@ -93,18 +98,29 @@ export async function apiRequest<T extends z.ZodType>(
   }
   if (!bridge) throw new Error("No session: apiRequest needs the SessionProvider.");
   const auth = bridge;
+  const epoch = auth.epoch();
+  const current = () => {
+    if (auth.epoch() !== epoch) throw new SessionEndedError();
+  };
+
   let token = auth.accessToken() ?? (await auth.refresh());
+  current();
   if (!token) throw await apiErrorFromResponse(unauthenticated());
 
   let response = await send(path, options, token);
+  current();
   if (response.status === 401) {
     token = await auth.refresh();
+    current();
     if (!token) throw await apiErrorFromResponse(response);
     response = await send(path, options, token);
+    current();
     if (response.status === 401) auth.sessionRejected();
   }
   if (!response.ok) throw await apiErrorFromResponse(response);
-  return parse(path, response, options.schema);
+  const data = await parse(path, response, options.schema);
+  current();
+  return data;
 }
 
 function unauthenticated(): Response {

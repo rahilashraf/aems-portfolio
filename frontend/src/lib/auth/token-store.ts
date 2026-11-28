@@ -16,7 +16,23 @@ export const RENEW_BEFORE_EXPIRY_MS = 60_000;
 
 let current: AccessToken | null = null;
 
+/**
+ * Session generation for this tab (FE1B-001). Every authentication operation records the epoch it
+ * started in and discards its result if the epoch has moved on: the session ended, or a new one
+ * started, while it was in flight. Results are applied synchronously right after that check.
+ */
+let epoch = 0;
+
 export const tokenStore = {
+  epoch(): number {
+    return epoch;
+  },
+  /** End the current session generation: drop the token and make every pending result stale. */
+  invalidate(): number {
+    current = null;
+    epoch += 1;
+    return epoch;
+  },
   get(): AccessToken | null {
     return current;
   },
@@ -29,6 +45,7 @@ export const tokenStore = {
     };
     return current;
   },
+  /** Forget the token only (page hide); pending work of this generation stays valid. */
   clear(): void {
     current = null;
   },

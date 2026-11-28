@@ -317,6 +317,14 @@ Also verified:
 
 Ending the session clears the token and every cached query.
 
+**Session generations (review finding FE1B-001).** Work can still be in flight when a session ends: a refresh, the bootstrap `/auth/me/`, or an authenticated query.
+- Each bootstrap starts a new generation (`tokenStore.invalidate()`), and ending the session closes it.
+- Every refresh, bootstrap step and API request records its generation. A result that arrives after its generation closed is discarded; `apiRequest` throws `SessionEndedError`.
+- The coordinator shares an in-flight rotation only within one generation, so a new session never accepts the previous session's result.
+- An ended session makes no further refresh requests until the next bootstrap.
+- Session end aborts in-flight queries before clearing the cache.
+- Web Locks serialisation, rotation and the retry offered after temporary failures are unchanged.
+
 **Renewal:**
 - **Proactive:** 60 s before expiry, or at half-life for tokens shorter than two minutes. A unit test found that short tokens otherwise caused a hot refresh loop. Hidden tabs renew when they become visible again.
 - **Reactive:** on 401, refresh once and retry once. A second 401 ends the session.

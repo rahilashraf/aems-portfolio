@@ -4,7 +4,7 @@ import { z } from "zod";
 
 import { problem, setupApiServer } from "@/test/api";
 
-import { ApiContractError, ApiError, NetworkError } from "./errors";
+import { ApiContractError, ApiError, NetworkError, SessionEndedError } from "./errors";
 import { apiRequest, setAuthBridge, type AuthBridge } from "./http";
 
 const server = setupApiServer();
@@ -12,6 +12,7 @@ const schema = z.object({ ok: z.boolean() });
 
 function bridge(overrides: Partial<AuthBridge> = {}): AuthBridge {
   const value: AuthBridge = {
+    epoch: () => 0,
     accessToken: vi.fn(() => "token-1"),
     refresh: vi.fn(async () => "token-2"),
     sessionRejected: vi.fn(),
@@ -180,5 +181,81 @@ describe("apiRequest", () => {
     server.use(http.get("/api/v1/me/", () => problem(403, "permission_denied")));
     await expect(apiRequest("/me/", { schema })).rejects.toMatchObject({ status: 403 });
     expect(auth.refresh).not.toHaveBeenCalled();
+  });
+
+  describe("session generations (FE1B-001)", () => {
+    function generations() {
+      let epoch = 0;
+      return { end: () => (epoch += 1), current: () => epoch };
+    }
+
+    it("discards a response that arrives after the session ended", async () => {
+      const session = generations();
+      bridge({ epoch: session.current });
+      server.use(
+        http.get("/api/v1/me/", () => {
+          session.end(); // the session ends while the response is on its way
+          return HttpResponse.json({ ok: true });
+        }),
+      );
+      await expect(apiRequest("/me/", { schema })).rejects.toBeInstanceOf(SessionEndedError);
+    });
+
+    it("does not retry with a token refreshed for a session that ended meanwhile", async () => {
+      const session = generations();
+      const seen: (string | null)[] = [];
+      const auth = bridge({
+        epoch: session.current,
+        refresh: vi.fn(async () => {
+          session.end();
+          return "token-from-ended-session";
+        }),
+      });
+      server.use(
+        http.get("/api/v1/me/", ({ request }) => {
+          seen.push(request.headers.get("authorization"));
+          return problem(401, "token_expired");
+        }),
+      );
+      await expect(apiRequest("/me/", { schema })).rejects.toBeInstanceOf(SessionEndedError);
+      expect(seen).toEqual(["Bearer token-1"]);
+      expect(auth.sessionRejected).not.toHaveBeenCalled();
+    });
+
+    it("a stale 401 never ends the newer session", async () => {
+      const session = generations();
+      const auth = bridge({ epoch: session.current });
+      let calls = 0;
+      server.use(
+        http.get("/api/v1/me/", () => {
+          calls += 1;
+          if (calls === 2) session.end(); // a new generation began before the retry answered
+          return problem(401, "authentication_failed");
+        }),
+      );
+      await expect(apiRequest("/me/", { schema })).rejects.toBeInstanceOf(SessionEndedError);
+      expect(auth.sessionRejected).not.toHaveBeenCalled();
+    });
+
+    it("discards a refresh that completes after the session ended before any request", async () => {
+      const session = generations();
+      let requests = 0;
+      bridge({
+        epoch: session.current,
+        accessToken: vi.fn(() => null),
+        refresh: vi.fn(async () => {
+          session.end();
+          return "late-token";
+        }),
+      });
+      server.use(
+        http.get("/api/v1/me/", () => {
+          requests += 1;
+          return HttpResponse.json({ ok: true });
+        }),
+      );
+      await expect(apiRequest("/me/", { schema })).rejects.toBeInstanceOf(SessionEndedError);
+      expect(requests).toBe(0);
+    });
   });
 });

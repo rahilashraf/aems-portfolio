@@ -20,20 +20,26 @@ export interface LockManagerLike {
 }
 
 export interface RefreshCoordinator {
-  refresh(): Promise<TokenResponse | null>;
+  /**
+   * Rotate the refresh token. Callers in the same session generation (`epoch`) share one
+   * in-flight rotation; a caller from a newer generation never joins an older one's (FE1B-001).
+   */
+  refresh(epoch?: number): Promise<TokenResponse | null>;
 }
 
 export function createRefreshCoordinator(
   rotate: () => Promise<TokenResponse | null>,
   locks: LockManagerLike | null = browserLocks(),
 ): RefreshCoordinator {
-  let inFlight: Promise<TokenResponse | null> | null = null;
+  let inFlight: { epoch: number; promise: Promise<TokenResponse | null> } | null = null;
   return {
-    refresh() {
-      inFlight ??= (locks ? locks.request(REFRESH_LOCK, rotate) : rotate()).finally(() => {
-        inFlight = null;
+    refresh(epoch = 0) {
+      if (inFlight?.epoch === epoch) return inFlight.promise;
+      const promise = (locks ? locks.request(REFRESH_LOCK, rotate) : rotate()).finally(() => {
+        if (inFlight?.promise === promise) inFlight = null;
       });
-      return inFlight;
+      inFlight = { epoch, promise };
+      return promise;
     },
   };
 }

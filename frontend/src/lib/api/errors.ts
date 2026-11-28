@@ -55,6 +55,18 @@ export class ApiContractError extends Error {
   }
 }
 
+/**
+ * The session ended (or a new one started) while the request was in flight. Its result belongs to
+ * the old session and is discarded (FE1B-001).
+ */
+export class SessionEndedError extends Error {
+  override readonly name = "SessionEndedError";
+
+  constructor() {
+    super("The session ended while the request was in flight.");
+  }
+}
+
 /** The API could not be reached (offline, DNS, connection reset). */
 export class NetworkError extends Error {
   override readonly name = "NetworkError";

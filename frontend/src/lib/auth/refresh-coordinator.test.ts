@@ -96,4 +96,21 @@ describe("createRefreshCoordinator", () => {
     const rotate = vi.fn(async () => token("d"));
     await expect(createRefreshCoordinator(rotate).refresh()).resolves.toEqual(token("d"));
   });
+
+  it("never shares an in-flight rotation with a newer session generation (FE1B-001)", async () => {
+    const first = deferred<TokenResponse | null>();
+    const rotate = vi
+      .fn<() => Promise<TokenResponse | null>>()
+      .mockReturnValueOnce(first.promise)
+      .mockResolvedValueOnce(token("new"));
+    const coordinator = createRefreshCoordinator(rotate, null);
+    const old = coordinator.refresh(1);
+    const sameGeneration = coordinator.refresh(1);
+    const newer = coordinator.refresh(2);
+    await expect(newer).resolves.toEqual(token("new"));
+    first.resolve(token("old"));
+    await expect(old).resolves.toEqual(token("old"));
+    await expect(sameGeneration).resolves.toEqual(token("old"));
+    expect(rotate).toHaveBeenCalledTimes(2);
+  });
 });

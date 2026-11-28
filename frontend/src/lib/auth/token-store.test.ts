@@ -21,4 +21,15 @@ describe("tokenStore", () => {
     tokenStore.clear();
     expect(tokenStore.get()).toBeNull();
   });
+
+  it("invalidate drops the token and starts a new session generation; clear keeps it", () => {
+    const before = tokenStore.epoch();
+    tokenStore.set("a", 600);
+    tokenStore.clear();
+    expect(tokenStore.epoch()).toBe(before);
+    tokenStore.set("b", 600);
+    expect(tokenStore.invalidate()).toBe(before + 1);
+    expect(tokenStore.get()).toBeNull();
+    expect(tokenStore.epoch()).toBe(before + 1);
+  });
 });
