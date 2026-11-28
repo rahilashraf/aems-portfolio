@@ -1,11 +1,13 @@
 # Security
 
-AEMS (Assessment & Examination Management System) is a multi-tenant backend built as a
-portfolio project. This document describes how to report vulnerabilities, the security model
+AEMS (Assessment & Examination Management System) is a multi-tenant backend and web frontend built
+as a portfolio project. This document describes how to report vulnerabilities, the security model
 implemented in Phase 1, the configuration a deployment must provide, how to operate the
 security-relevant background commands, and the known limitations.
 
-> **Status.** Phase 1 (backend foundation) has been implemented and reviewed in eight batches.
+> **Status.** Phase 1 (backend foundation) has been implemented and reviewed in eight batches. The
+> Phase 1 frontend (FE-1A shell, FE-1B API integration and session foundation) connects to it
+> through a same-origin proxy; sign-in UI arrives with FE-2.
 > AEMS has **not** been deployed, penetration-tested by a third party or certified against any
 > standard. Passing the automated checks described here is evidence of the implemented controls,
 > not a production certification.
@@ -55,6 +57,7 @@ enforced in the backend and, where possible, again in the database.
 | Abuse | Atomic PostgreSQL rate limiter and per-account backoff; generic responses for login, password reset and invitation tokens | ADR-0004, ADR-0013 |
 | API | JSON only; 2.5 MiB body cap (413); nesting limit (400); RFC 9457 errors with stable codes and request ids; no internal details | ADR-0007, ADR-0009, ADR-0019 |
 | Hardening review | Batch 8 findings AEMS-019 to AEMS-028 and the cross-cutting security suites | ADR-0019 |
+| Frontend | Same-origin `/api/v1` proxy with allowlisted headers; access tokens in memory only; refreshes serialised across tabs; nonce-based CSP; presentation-only permission checks | ADR-0020 |
 
 ### Authentication and token handling
 
@@ -70,6 +73,32 @@ enforced in the backend and, where possible, again in the database.
   expire after `DJANGO_PASSWORD_RESET_TIMEOUT` seconds. The request endpoint always answers 202
   and never sends mail itself.
 - MFA, SSO and self-service signup are out of scope for Phase 1.
+
+### Frontend (web application)
+
+- **Same-origin proxy.** The browser calls only its own origin. `/api/v1/*` is forwarded to Django
+  by a Next.js Route Handler. It:
+  - forwards an allowlist of request headers and only the `csrftoken` and `aems_refresh` cookies;
+  - always drops client-supplied `X-Forwarded-*`, `Forwarded`, `X-Real-IP` and similar headers;
+  - strips upstream CORS headers.
+- **Cookies stay first-party** and unchanged, so refresh and CSRF work without CORS.
+- **Tokens.**
+  - Access tokens are held in JavaScript memory per tab and cleared on session end and on page
+    hide. They are never written to Web Storage, cookies, IndexedDB, URLs or logs; E2E tests
+    check each of these.
+  - The refresh token is only ever the HttpOnly cookie.
+- **Refresh coordination.** Refreshes are single-flight within a tab and serialised across tabs
+  with the Web Lock `aems-refresh`, so rotation never trips the backend's reuse revocation.
+  Session end is broadcast to every tab (no token data) and clears all cached API data.
+- **Authorization stays in Django.**
+  - Route protection and permission-aware navigation are presentation only.
+  - Unknown, closed, malformed and other tenants' organizations render one identical view.
+- **Content Security Policy.**
+  - A per-response nonce, with `script-src 'self' 'nonce-…' 'strict-dynamic'`,
+    `connect-src 'self'` and `frame-ancestors 'none'`. There is no `eval`.
+  - Injected inline scripts and event handlers are blocked (E2E-verified).
+- **Headers.** `nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy`, `Permissions-Policy`, COOP
+  and CORP `same-origin`; HSTS in production; every page `noindex`.
 
 ### Organization and tenant isolation
 
@@ -156,6 +185,24 @@ Behind a reverse proxy:
   `X-Forwarded-For`.
 
 With both unset, forwarded headers are ignored.
+
+### Frontend deployment gate (ADR-0020 part 2)
+
+The proxy was verified against the real backend in CI. Production use additionally requires the
+following, which must be **verified on the actual deployment** (nothing is deployed in Phase 1):
+
+| Setting | Requirement |
+|---|---|
+| `AEMS_API_ORIGIN` (frontend) | `https://` API origin; a production build refuses anything else except loopback |
+| `AEMS_TRUSTED_PROXY_HOPS` (frontend) | Exact number of load balancers you control in front of Next.js that append to `X-Forwarded-For` (`0` if Next.js is directly exposed) |
+| `DJANGO_CSRF_TRUSTED_ORIGINS` | The frontend's `https://` origin (the only CSRF setting the proxy needs) |
+| `DJANGO_ALLOWED_HOSTS` | The API host the proxy connects to |
+| `DJANGO_CORS_ALLOWED_ORIGINS` | Empty: the browser never calls the API cross-origin |
+| Origin lock-down | Django reachable **only** through the frontend proxy, plus health probes (private networking, egress allowlist, or an origin-authentication header enforced in front of Django) |
+| `DJANGO_TRUSTED_PROXY_COUNT` | The `X-Forwarded-For` entries produced by trusted hops after the frontend (for example `2` when a load balancer in front of Django appends the frontend's address); `0` until origin lock-down is in place |
+
+Until origin lock-down and the hop counts are in place, keep both counts at `0`. All users then
+share Django's per-IP rate-limit buckets, which is an availability risk, not a bypass.
 
 ## Secret management
 
@@ -307,3 +354,8 @@ These are deliberate Phase 1 scope limits or residual risks, not open defects:
 | Timing | Responses avoid observable differences such as SMTP calls, but the endpoints are not constant time. |
 | Email delivery | At least once; deliverability depends on SPF, DKIM and DMARC configured by the operator. |
 | No deployment | No WAF, TLS termination, backups or monitoring are provided by this repository. |
+| Shared per-IP limits behind the proxy | Until the frontend deployment gate is met, Django sees the proxy's address for every user, so per-IP rate limits are shared (one client can exhaust `login_ip` for everyone). Per-account limits are unaffected. |
+| Browsers without Web Locks | Refreshes are then serialised only within a tab; two tabs refreshing at the same moment make the backend revoke the session (the user is signed out, nothing is exposed). |
+| Client-side route protection | Pages are protected in the browser because access tokens never reach the server render; the API authorises every request. |
+| `style-src 'unsafe-inline'` | Approved CSP trade-off for UI-library inline styles; scripts remain nonce-only. |
+| No sign-in UI yet | FE-2 adds sign-in, sign-out and password management; FE-1B ships the session foundation only. |
