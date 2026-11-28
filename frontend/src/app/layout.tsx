@@ -2,6 +2,7 @@ import "@/styles/globals.css";
 
 import { type Metadata, type Viewport } from "next";
 import { Geist, Geist_Mono } from "next/font/google";
+import { headers } from "next/headers";
 import { type ReactNode } from "react";
 
 import { Providers } from "@/components/providers";
@@ -29,7 +30,12 @@ export const viewport: Viewport = {
   ],
 };
 
-export default function RootLayout({ children }: { children: ReactNode }) {
+/**
+ * Every page renders per request: the CSP nonce from `src/proxy.ts` must reach Next.js' scripts
+ * and the theme script, which a prerendered page could not carry.
+ */
+export default async function RootLayout({ children }: { children: ReactNode }) {
+  const nonce = (await headers()).get("x-nonce") ?? undefined;
   return (
     <html
       lang="en"
@@ -38,7 +44,7 @@ export default function RootLayout({ children }: { children: ReactNode }) {
     >
       <body>
         <SkipLink />
-        <Providers>{children}</Providers>
+        <Providers nonce={nonce}>{children}</Providers>
       </body>
     </html>
   );
