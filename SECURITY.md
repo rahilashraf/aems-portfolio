@@ -1,13 +1,16 @@
 # Security
 
-AEMS (Assessment & Examination Management System) is a multi-tenant backend and web frontend built
-as a portfolio project. This document describes how to report vulnerabilities, the security model
+AEMS (Automated Examination & Marking System; formerly planned as an "Assessment & Examination
+Management System", see [ADR-0021](docs/adr/0021-product-redesign-automated-examination-and-marking.md))
+is a multi-tenant backend and web frontend built as a portfolio project. This document describes how to report vulnerabilities, the security model
 implemented in Phase 1, the configuration a deployment must provide, how to operate the
 security-relevant background commands, and the known limitations.
 
 > **Status.** Phase 1 (backend foundation) has been implemented and reviewed in eight batches. The
 > Phase 1 frontend (FE-1A shell, FE-1B API integration and session foundation) connects to it
-> through a same-origin proxy; sign-in UI arrives with FE-2.
+> through a same-origin proxy; sign-in UI arrives with R1 (formerly FE-2). Security requirements
+> for the redesigned product (question banks, exams, scans, results) are in
+> [docs/redesign/security-and-tenancy.md](docs/redesign/security-and-tenancy.md).
 > AEMS has **not** been deployed, penetration-tested by a third party or certified against any
 > standard. Passing the automated checks described here is evidence of the implemented controls,
 > not a production certification.
@@ -343,7 +346,7 @@ These are deliberate Phase 1 scope limits or residual risks, not open defects:
 
 | Limitation | Notes |
 |---|---|
-| No PostgreSQL row-level security | Isolation is enforced by the application, plus composite foreign keys where rows reference each other. A decision on RLS is a **Phase 2 prerequisite** before student, examination or response data is stored (ADR-0003). |
+| No PostgreSQL row-level security | Isolation is enforced by the application, plus composite foreign keys where rows reference each other. A decision on RLS is a **Phase 2 prerequisite** before student, examination or response data is stored (ADR-0003). In the redesign roadmap this gate is **R1**, before any question-bank, exam, student, scan or result data ([redesign security](docs/redesign/security-and-tenancy.md) §2). |
 | Tenant reassignment of unreferenced rows | Application-level only; raw SQL by a privileged database role could move a row that nothing references. |
 | Database superuser and owner role | Can bypass triggers and privileges. The audit log is tamper-resistant against the application, not against database administrators; hash chaining and external archival are deferred. |
 | No MFA, SSO or account lockout notifications | Out of scope for Phase 1. |
@@ -358,4 +361,4 @@ These are deliberate Phase 1 scope limits or residual risks, not open defects:
 | Browsers without Web Locks | Refreshes are then serialised only within a tab; two tabs refreshing at the same moment make the backend revoke the session (the user is signed out, nothing is exposed). |
 | Client-side route protection | Pages are protected in the browser because access tokens never reach the server render; the API authorises every request. |
 | `style-src 'unsafe-inline'` | Approved CSP trade-off for UI-library inline styles; scripts remain nonce-only. |
-| No sign-in UI yet | FE-2 adds sign-in, sign-out and password management; FE-1B ships the session foundation only. |
+| No sign-in UI yet | R1 (formerly FE-2) adds sign-in, sign-out and password management; FE-1B ships the session foundation only. |
