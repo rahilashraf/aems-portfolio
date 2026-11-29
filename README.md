@@ -487,15 +487,27 @@ push to `main`, with no path filters ([ADR-0011](docs/adr/0011-continuous-integr
 ## Frontend
 
 The web application lives in [`frontend/`](frontend/README.md) (Next.js, React, strict TypeScript,
-Tailwind CSS, shadcn/ui on Radix). **FE-1A** provides the foundation, design system and responsive
-application shell; it is not yet connected to the API (FE-1B) and has no sign-in UI (FE-2).
+Tailwind CSS, shadcn/ui on Radix, TanStack Query).
+
+- **FE-1A:** the design system and responsive application shell.
+- **FE-1B** connects the frontend to the API:
+  - a same-origin `/api/v1` proxy, which keeps the refresh and CSRF cookies first-party;
+  - an in-memory session with renewal coordinated across tabs;
+  - the organization chooser and a read-only organization overview;
+  - a nonce-based CSP.
+- **FE-2** adds sign-in.
+
 Architecture: [ADR-0020](docs/adr/0020-frontend-architecture.md). Commands: `make fe-install`,
 `make fe-dev`, `make fe-qa`, `make fe-browser`.
 
 [Frontend CI](.github/workflows/frontend-ci.yml) runs on every pull request and push to `main`:
-lint and type check, unit and component tests with coverage gates, production build checks,
-Playwright browser and accessibility tests (Chromium, mobile Chromium, WebKit), dependency audit,
-and a `Frontend CI result` aggregator.
+- lint and type check;
+- unit, component and OpenAPI contract tests with coverage gates;
+- production build checks;
+- Playwright tests against the real Django backend (Chromium, mobile Chromium, WebKit), with
+  proxy verification in two trust phases and accessibility checks;
+- a dependency audit;
+- a `Frontend CI result` aggregator.
 
 ## Security
 

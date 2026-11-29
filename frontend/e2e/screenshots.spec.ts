@@ -1,7 +1,9 @@
 import { mkdirSync } from "node:fs";
 
-import { expect, test } from "@playwright/test";
+import { type Page } from "@playwright/test";
 
+import { BACKEND, seed, signIn } from "./backend";
+import { expect, test } from "./fixtures";
 import { DEV_ROUTES, useTheme } from "./helpers";
 
 /**
@@ -12,40 +14,59 @@ test.skip(process.env.SCREENSHOTS !== "1", "Set SCREENSHOTS=1 to capture review 
 test.skip(({ browserName }) => browserName !== "chromium", "Captured once, with Chromium");
 test.use({ deviceScaleFactor: 2 });
 
-const PAGES = [
-  { path: "/", name: "holding", fullPage: false, dev: false },
-  { path: "/dev/shell", name: "shell", fullPage: false, dev: true },
-  { path: "/dev/ui", name: "gallery", fullPage: true, dev: true },
-];
+async function capture(page: Page, name: string, theme: string, device: string, fullPage = false) {
+  await page.evaluate(() => document.fonts.ready);
+  await page.evaluate(() =>
+    Promise.allSettled(
+      document
+        .getAnimations()
+        .filter((a) => a.effect?.getComputedTiming().iterations !== Infinity)
+        .map((a) => a.finished),
+    ),
+  );
+  mkdirSync("screenshots", { recursive: true });
+  await page.screenshot({ path: `screenshots/${name}-${device}-${theme}.png`, fullPage });
+}
 
 for (const theme of ["light", "dark"] as const) {
-  for (const target of PAGES) {
+  test(`application pages (${theme})`, async ({ page }, info) => {
+    test.skip(!BACKEND, "Requires the real-backend stack");
+    const device = info.project.name.includes("mobile") ? "mobile" : "desktop";
+    await useTheme(page, theme);
+    await page.goto("/signed-out");
+    await expect(page.getByRole("heading", { level: 1 })).toBeVisible();
+    await capture(page, "signed-out", theme, device);
+
+    // The overview as the Owner of Northwind Academy.
+    await signIn(page, seed().accounts.ownerA);
+    await page.goto(`/o/${seed().organizations.northwind.id}`);
+    await expect(page.getByText("northwind-academy")).toBeVisible();
+    await capture(page, "overview", theme, device);
+    if (device === "mobile") {
+      await page.getByRole("button", { name: "Toggle navigation" }).click();
+      await expect(page.getByRole("navigation", { name: "Main navigation" })).toBeVisible();
+      await capture(page, "overview-navigation", theme, device);
+    }
+
+    // The chooser for an account with two pages of organizations (signing in replaces the
+    // refresh cookie, so the next page load restores this account's session).
+    await signIn(page, seed().accounts.many);
+    await page.goto("/organizations");
+    await expect(page.getByRole("navigation", { name: "Pagination" })).toBeVisible();
+    await capture(page, "organizations", theme, device, true);
+  });
+
+  for (const target of [
+    { path: "/dev/shell", name: "dev-shell", fullPage: false },
+    { path: "/dev/ui", name: "dev-gallery", fullPage: true },
+  ]) {
     test(`${target.name} (${theme})`, async ({ page }, info) => {
-      test.skip(target.dev && !DEV_ROUTES, "Requires review routes");
-      mkdirSync("screenshots", { recursive: true });
+      test.skip(!DEV_ROUTES, "Requires review routes");
       await useTheme(page, theme);
       await page.goto(target.path);
       await expect(page.locator("h1").first()).toBeVisible();
-      await page.evaluate(() => document.fonts.ready);
       const device = info.project.name.includes("mobile") ? "mobile" : "desktop";
-      await page.screenshot({
-        path: `screenshots/${target.name}-${device}-${theme}.png`,
-        fullPage: target.fullPage,
-        animations: "disabled",
-      });
+      await capture(page, target.name, theme, device, target.fullPage);
     });
   }
 }
-
-test("mobile navigation open (light)", async ({ page }, info) => {
-  test.skip(!DEV_ROUTES || !info.project.name.includes("mobile"), "Mobile review build only");
-  mkdirSync("screenshots", { recursive: true });
-  await useTheme(page, "light");
-  await page.goto("/dev/shell");
-  await page.getByRole("button", { name: "Toggle navigation" }).click();
-  await expect(page.getByRole("dialog", { name: "Navigation" })).toBeVisible();
-  await page.screenshot({
-    path: "screenshots/shell-mobile-navigation-light.png",
-    animations: "disabled",
-  });
-});

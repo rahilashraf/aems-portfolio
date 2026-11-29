@@ -1,0 +1,138 @@
+import { isIP } from "node:net";
+
+/**
+ * Same-origin API proxy rules (ADR-0020 part 2). Pure functions used by the Route Handler at
+ * `src/app/api/v1/[[...path]]/route.ts`; the handler only performs I/O.
+ *
+ * Security properties:
+ * - Only `/api/v1/` paths are forwarded, to the configured origin only, with the path and its
+ *   trailing slash unchanged.
+ * - Request headers are **allowlisted**. Client-supplied `X-Forwarded-*`, `Forwarded`,
+ *   `X-Real-IP` and similar headers are always dropped; at most one `X-Forwarded-For` value is
+ *   sent, derived from `AEMS_TRUSTED_PROXY_HOPS` (0 = none).
+ * - Only the two cookies the API uses (`csrftoken`, `aems_refresh`) are forwarded.
+ * - Upstream CORS headers are dropped (the browser never makes cross-origin API calls), and
+ *   redirects to the API origin are rewritten to same-origin paths.
+ */
+
+export const API_PREFIX = "/api/v1/";
+/** JSON API bodies are small; larger bodies are refused before reaching Django. */
+export const MAX_REQUEST_BODY_BYTES = 1_048_576;
+export const UPSTREAM_TIMEOUT_MS = 30_000;
+
+const FORWARDED_REQUEST_HEADERS = [
+  "accept",
+  "accept-language",
+  "authorization",
+  "content-type",
+  "if-match",
+  "if-none-match",
+  "origin",
+  "referer",
+  "user-agent",
+  "x-csrftoken",
+  "x-request-id",
+] as const;
+
+const FORWARDED_COOKIES = new Set(["csrftoken", "aems_refresh"]);
+
+/** Never copied from the upstream response (hop-by-hop, transport-specific or cross-origin). */
+const DROPPED_RESPONSE_HEADERS = new Set([
+  "connection",
+  "keep-alive",
+  "proxy-authenticate",
+  "proxy-authorization",
+  "te",
+  "trailer",
+  "transfer-encoding",
+  "upgrade",
+  "content-encoding",
+  "content-length",
+  "server",
+  "set-cookie",
+]);
+
+/**
+ * The upstream URL for a request, or null if the request is not for the API. The result is built
+ * from the configured origin and the request's normalised path, so it can never point elsewhere.
+ */
+export function upstreamUrl(apiOrigin: string, requestUrl: string): URL | null {
+  const incoming = new URL(requestUrl);
+  if (!incoming.pathname.startsWith(API_PREFIX) && incoming.pathname !== "/api/v1") return null;
+  // Encoded slashes and dot segments are refused rather than interpreted.
+  if (/%2f|%5c|%2e/i.test(incoming.pathname)) return null;
+  const target = new URL(incoming.pathname + incoming.search, apiOrigin);
+  if (target.origin !== apiOrigin || !target.pathname.startsWith("/api/v1")) return null;
+  return target;
+}
+
+/**
+ * The client address to forward, or null. With `hops` trusted proxies in front of this server,
+ * the address appended by the outermost trusted proxy is the `hops`-th entry from the right of
+ * `X-Forwarded-For` (the same rule Django applies with `DJANGO_TRUSTED_PROXY_COUNT`). Anything a
+ * client wrote further left is ignored. With 0 hops nothing is trusted or forwarded.
+ */
+export function trustedClientAddress(headers: Headers, hops: number): string | null {
+  if (hops <= 0) return null;
+  const entries = (headers.get("x-forwarded-for") ?? "")
+    .split(",")
+    .map((entry) => entry.trim())
+    .filter(Boolean);
+  if (entries.length < hops) return null;
+  const candidate = entries[entries.length - hops] ?? "";
+  return isIP(candidate) ? candidate : null;
+}
+
+function filteredCookies(header: string | null): string | null {
+  if (!header) return null;
+  const kept = header
+    .split(";")
+    .map((part) => part.trim())
+    .filter((part) => FORWARDED_COOKIES.has(part.slice(0, part.indexOf("=")).trim()));
+  return kept.length ? kept.join("; ") : null;
+}
+
+/** Allowlisted request headers plus, when trusted, exactly one X-Forwarded-For value. */
+export function upstreamRequestHeaders(incoming: Headers, clientAddress: string | null): Headers {
+  const headers = new Headers();
+  for (const name of FORWARDED_REQUEST_HEADERS) {
+    const value = incoming.get(name);
+    if (value !== null) headers.set(name, value);
+  }
+  const cookies = filteredCookies(incoming.get("cookie"));
+  if (cookies) headers.set("cookie", cookies);
+  if (clientAddress) headers.set("x-forwarded-for", clientAddress);
+  // Ask for an uncompressed body so it can be streamed through unchanged.
+  headers.set("accept-encoding", "identity");
+  return headers;
+}
+
+/** Response headers for the browser: safe upstream headers plus every Set-Cookie unchanged. */
+export function downstreamResponseHeaders(upstream: Headers, apiOrigin: string): Headers {
+  const headers = new Headers();
+  upstream.forEach((value, name) => {
+    if (DROPPED_RESPONSE_HEADERS.has(name) || name.startsWith("access-control-")) return;
+    if (name === "location") {
+      const location = new URL(value, apiOrigin);
+      headers.set(
+        name,
+        location.origin === apiOrigin ? location.pathname + location.search + location.hash : value,
+      );
+      return;
+    }
+    headers.set(name, value);
+  });
+  for (const cookie of upstream.getSetCookie()) headers.append("set-cookie", cookie);
+  return headers;
+}
+
+/** Problem Details (RFC 9457) generated by the proxy itself, in the backend's shape. */
+export function proxyProblem(status: number, code: string, title: string, detail: string) {
+  return new Response(
+    JSON.stringify({ type: "about:blank", title, status, detail, code, request_id: null }),
+    {
+      status,
+      headers: { "content-type": "application/problem+json", "cache-control": "no-store" },
+    },
+  );
+}

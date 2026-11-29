@@ -78,3 +78,10 @@ describe("SessionSplash", () => {
     expect(screen.getByRole("status")).toHaveTextContent("Loading AEMS");
   });
 });
+
+describe("EmptyState heading level", () => {
+  it("renders the title as a heading when it is the whole page", () => {
+    render(<EmptyState icon={Inbox} title="Nothing here" headingLevel="h1" />);
+    expect(screen.getByRole("heading", { level: 1, name: "Nothing here" })).toBeInTheDocument();
+  });
+});

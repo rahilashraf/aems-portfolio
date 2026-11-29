@@ -17,16 +17,26 @@ interface EmptyStateProps {
   /** A real, working action only (never a placeholder). */
   action?: ReactNode | undefined;
   className?: string | undefined;
+  /** Render the title as a heading, e.g. "h1" when the empty state is the whole page. */
+  headingLevel?: "h1" | "h2" | undefined;
 }
 
-export function EmptyState({ icon: Icon, title, description, action, className }: EmptyStateProps) {
+export function EmptyState({
+  icon: Icon,
+  title,
+  description,
+  action,
+  className,
+  headingLevel,
+}: EmptyStateProps) {
+  const Heading = headingLevel;
   return (
     <Empty className={className}>
       <EmptyHeader>
         <EmptyMedia variant="icon">
           <Icon aria-hidden="true" />
         </EmptyMedia>
-        <EmptyTitle>{title}</EmptyTitle>
+        <EmptyTitle>{Heading ? <Heading>{title}</Heading> : title}</EmptyTitle>
         {description ? <EmptyDescription>{description}</EmptyDescription> : null}
       </EmptyHeader>
       {action ? <EmptyContent>{action}</EmptyContent> : null}
