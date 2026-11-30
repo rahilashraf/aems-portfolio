@@ -5,6 +5,15 @@ lightweight [Michael Nygard](https://cognitect.com/blog/2011/11/15/documenting-a
 format. New ADRs copy [`template.md`](template.md) and take the next number. Accepted ADRs are not
 rewritten; a change of direction is recorded in a new ADR that supersedes the old one.
 
+> **Product redesign (ADR-0021).**
+>
+> - **Name.** AEMS is being redirected from the broad "Assessment & Examination Management System"
+>   to the **Automated Examination & Marking System**; see [`docs/redesign/`](../redesign/).
+> - **ADRs 0001–0020 remain the historical and current record for the foundation.** Where they
+>   mention the earlier product, online examinations or "Phase 2", read them with the mapping in
+>   [scope and migration](../redesign/scope-and-migration.md) §4: the RLS gate becomes R1, and the
+>   domain work becomes R2–R6.
+
 | ADR | Title | Status |
 |---|---|---|
 | [0001](0001-record-architecture-decisions.md) | Record architecture decisions | Accepted |
@@ -26,4 +35,5 @@ rewritten; a change of direction is recorded in a new ADR that supersedes the ol
 | [0017](0017-organization-rbac-implementation.md) | Organization RBAC implementation | Accepted; refined by 0019 |
 | [0018](0018-invitations-and-onboarding.md) | Invitations and organization onboarding | Accepted; refined by 0019 |
 | [0019](0019-phase-1-security-hardening.md) | Phase 1 security hardening and review | Accepted (pending Batch 8 review) |
-| [0020](0020-frontend-architecture.md) | Frontend architecture (Phase 1 Frontend) | Part 1 accepted; Part 2 (FE-1B) accepted pending review |
+| [0020](0020-frontend-architecture.md) | Frontend architecture (Phase 1 Frontend) | Accepted (FE-1A merged in PR #11, FE-1B in PR #12) |
+| [0021](0021-product-redesign-automated-examination-and-marking.md) | Product redesign: Automated Examination & Marking System | Proposed (Phase R0) |

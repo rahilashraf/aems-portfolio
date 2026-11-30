@@ -1,11 +1,45 @@
-# AEMS — Assessment & Examination Management System
+# AEMS — Automated Examination & Marking System
 
-AEMS is a multi-organization SaaS platform for schools, universities, and training organizations,
-supporting online and paper-based examinations with strict tenant isolation and customizable,
-organization-scoped roles and permissions.
+AEMS lets schools, universities, training providers and teachers run paper-based multiple-choice
+examinations end to end. Teachers:
 
-> **Status:** Phase 1 — Backend Foundation, Batch 7 (invitations and organization onboarding).
-> See the [Phase 1 plan](docs/phase-1-plan.md) and [Architecture Decision Records](docs/adr/README.md).
+1. maintain a reusable question bank;
+2. build and finalize examinations;
+3. print question papers and AEMS-generated bubble answer sheets;
+4. scan the completed sheets (upload or phone camera);
+5. let Optical Mark Recognition read and mark them deterministically;
+6. review anything ambiguous;
+7. approve and export the results.
+
+It runs on a multi-organization foundation with strict tenant isolation and organization-scoped
+roles and permissions.
+
+> **Status:** the foundation is complete:
+> - Phase 1 backend: identity, organizations, RBAC, audit, CI;
+> - FE-1A: frontend shell;
+> - FE-1B: secure API integration and session foundation.
+>
+> The product has been redesigned ([ADR-0021](docs/adr/0021-product-redesign-automated-examination-and-marking.md)),
+> and **Phase R0** (product redesign and architecture documentation) is in review. No
+> examination, scanning or marking feature is implemented yet. See the
+> [development roadmap](docs/redesign/development-roadmap.md) and the
+> [Architecture Decision Records](docs/adr/README.md).
+
+## Product direction
+
+AEMS was originally planned as a broad "Assessment & Examination Management System". It is now
+focused on one complete workflow. Online exam-taking, written or essay responses, AI grading,
+student accounts and SIS or LMS features are out of scope.
+
+| Document | Contents |
+|---|---|
+| [Product requirements](docs/redesign/product-requirements.md) | Personas, functional and non-functional requirements |
+| [Architecture](docs/redesign/architecture.md) | What is kept, new apps, worker, storage, uploads, PDFs, infrastructure review |
+| [Domain model](docs/redesign/domain-model.md) | Proposed entities, constraints, immutability and indexes |
+| [OMR design](docs/redesign/omr-design.md) | Sheet layout, templates, pipeline, review and accuracy measurement |
+| [Security and tenancy](docs/redesign/security-and-tenancy.md) | RLS gate (R1), confidentiality, upload and processing safety, permissions, retention |
+| [Development roadmap](docs/redesign/development-roadmap.md) | Phases R0–R7 with approval gates |
+| [Scope and migration](docs/redesign/scope-and-migration.md) | Removed, retained and deferred; phase mapping |
 
 ## Technology
 
@@ -495,7 +529,7 @@ Tailwind CSS, shadcn/ui on Radix, TanStack Query).
   - an in-memory session with renewal coordinated across tabs;
   - the organization chooser and a read-only organization overview;
   - a nonce-based CSP.
-- **FE-2** adds sign-in.
+- **R1** (formerly FE-2) adds sign-in, sign-out and password management.
 
 Architecture: [ADR-0020](docs/adr/0020-frontend-architecture.md). Commands: `make fe-install`,
 `make fe-dev`, `make fe-qa`, `make fe-browser`.

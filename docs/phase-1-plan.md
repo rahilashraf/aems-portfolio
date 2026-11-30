@@ -1,5 +1,17 @@
 # AEMS — Phase 1 Backend Foundation Plan
 
+> **Superseded product direction (2026-11-29).** This plan describes the original "Assessment &
+> Examination Management System" product. The product has since been redirected to the
+> **Automated Examination & Marking System**
+> ([ADR-0021](adr/0021-product-redesign-automated-examination-and-marking.md),
+> [`docs/redesign/`](redesign/)).
+>
+> - **Still accurate:** the Phase 1 foundation described here is complete and remains in use.
+> - **Superseded:** its product description and forward-looking references (online examinations,
+>   "Phase 2"). Their replacement is the
+>   [development roadmap](redesign/development-roadmap.md).
+> - **Kept as written:** the content below is the historical record.
+
 | | |
 |---|---|
 | **Status** | Approved with required corrections (incorporated below) |
