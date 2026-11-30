@@ -61,6 +61,7 @@ requires a new product decision.
 |---|---|
 | Multiple shuffled forms per exam | The domain model allows several versions; the first release prints one form (EX-8) |
 | Multiple correct answers, partial credit, negative marking | Scoring is versioned (`scoring_version`), so these can be added without breaking old results |
+| Voiding a question, or accepting several answers for one question after printing | Not an answer-key amendment: these change the maximum score or the scoring rules. The first release's amendment (D-3) corrects a key only ([domain model](domain-model.md) §3.4) |
 | Rich text, images or formulas in questions | Plain text first (QB-10) |
 | Per-teacher private banks and exams | Organization-wide visibility first (decision A-8) |
 | Live camera viewfinder | Native capture first (decision A-6) |

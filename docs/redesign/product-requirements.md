@@ -39,6 +39,14 @@ Students are **not users**. They exist only as minimal records for identifying a
 
 ## 3. Functional requirements
 
+**Terms.**
+- An **exam version** is an immutable snapshot of an examination.
+- The first version, created at finalization, defines the printed **exam form**: the question
+  paper, the answer sheet and the QR token.
+- An answer-key amendment (EX-10) creates a further **key version** of the same form. Uploads,
+  results and statistics are per form, marked with the form's current key version
+  ([domain model](domain-model.md) §3.4).
+
 Requirement identifiers (`QB-1`, `EX-1`, …) are referenced by the roadmap's acceptance criteria.
 
 ### 3.1 Question bank (R2)
@@ -69,6 +77,7 @@ Requirement identifiers (`QB-1`, `EX-1`, …) are referenced by the roadmap's ac
 | EX-7 | Generate, for a finalized version: the **question paper** (PDF), the **answer key** (PDF) and the **OMR answer sheet** (PDF). Generation is deterministic: the same version always produces the same documents. |
 | EX-8 | One form per exam in the first release: every student receives the same questions in the same order. |
 | EX-9 | No online exam delivery: AEMS never shows questions to students on screen. |
+| EX-10 | **Answer-key amendment** (subject to decision D-3, made in R3). If a finalized key is wrong, an authorized user records a corrected key with a reason. This creates a new immutable key version of the **same printed form**: same questions, order, marks, template and QR token, with version-owned corrections to the key. The original version and its key are preserved, and question-bank revisions are never changed ([domain model](domain-model.md) §3.4). |
 
 ### 3.3 OMR answer sheets (R3)
 
@@ -85,17 +94,17 @@ Requirement identifiers (`QB-1`, `EX-1`, …) are referenced by the roadmap's ac
 
 | ID | Requirement |
 |---|---|
-| SC-1 | Upload scanned **PDF**, **PNG** or **JPEG** files for an exam version (one or many sheets per upload). |
+| SC-1 | Upload scanned **PDF**, **PNG** or **JPEG** files for an exam form (one or many sheets per upload). |
 | SC-2 | Capture sheets with a **phone camera** in the responsive web application (R5). |
 | SC-3 | Validate every file: type by content (not extension), size, page count, pixel dimensions. Reject anything else with a clear reason. |
-| SC-4 | Identify the template and exam form from the QR code and confirm it matches the exam version the upload is for. |
+| SC-4 | Identify the template and exam form from the QR code and confirm it matches the exam form the upload is for (all key versions of a form share its QR token). |
 | SC-5 | Correct rotation and perspective using the registration markers. |
 | SC-6 | Reject captures that are too poor to read reliably (blur, glare, missing markers, too small), with a reason the user can act on. |
 | SC-7 | Detect every answer bubble and the student-number bubbles. |
 | SC-8 | Classify each question's response as **blank**, **single**, **multiple** or **uncertain**. |
-| SC-9 | Mark single responses against the immutable answer key; compute scores deterministically. |
-| SC-10 | Send uncertain and multiple responses, unreadable or unknown student numbers, and duplicates to **review**; never guess silently. |
-| SC-11 | Detect duplicate submissions: the same image uploaded twice, and a second sheet for a student who already has one for the same exam version. |
+| SC-9 | Mark single responses against the answer key of the form's current key version (immutable once created); compute scores deterministically. |
+| SC-10 | Never guess silently. Response handling distinguishes a **reliable detection of an invalid response** from an **unreliable detection**:<br>• one confidently detected correct answer: full marks, no review;<br>• one confidently detected incorrect answer: 0, no review;<br>• confidently detected blank: 0, no review;<br>• confidently detected **multiple** answers: 0, **flagged visibly** in the result details. Review is **optional**: a teacher may inspect it and apply an audited correction if the detection was wrong, but it does **not** block approval;<br>• **uncertain** detection: no marks awarded until resolved, and review is **required**, so the result cannot be approved while any uncertain response remains.<br>Unreadable or unknown student numbers and duplicate submissions also **require** review. |
+| SC-11 | Detect duplicate submissions: the same image uploaded twice, and a second sheet for a student who already has one for the same exam form. |
 | SC-12 | Keep processing status and history: who uploaded what, when it was processed, with which recognizer version, and what happened. |
 | SC-13 | Reprocessing the same image with the same recognizer version produces the same detection. |
 | SC-14 | No AI or machine-learning grading. Detection is classical image processing with documented thresholds. |
@@ -104,14 +113,15 @@ Requirement identifiers (`QB-1`, `EX-1`, …) are referenced by the roadmap's ac
 
 | ID | Requirement |
 |---|---|
-| RE-1 | A result per student per exam version: score, total, percentage and per-question outcome. |
+| RE-1 | A result per student per exam form, marked with the form's current key version: score, total, percentage and per-question outcome. |
 | RE-2 | Answer-level detail: detected response, the key, the outcome, and the sheet image crop for that question. |
-| RE-3 | A review queue for everything flagged in SC-10. |
+| RE-3 | A review queue for everything SC-10 flags: required items (uncertain responses, unknown or duplicate students) block approval, while optional items (multiple responses) are listed for inspection but do not block it. |
 | RE-4 | Manual corrections (response or student identity) require a **reason** and are recorded with who, when, before and after. The original detection is never overwritten. |
 | RE-5 | Results are **approved** (finalized) explicitly. Approved results are read-only; reopening requires permission and a reason and is audited. |
 | RE-6 | CSV export of approved results (safe against spreadsheet formula injection). |
-| RE-7 | Basic statistics per exam version: count, mean, median, minimum, maximum, standard deviation, score distribution, and per-question percentage correct and choice distribution. |
+| RE-7 | Basic statistics per exam form (current key version): count, mean, median, minimum, maximum, standard deviation, score distribution, and per-question percentage correct and choice distribution. |
 | RE-8 | Recomputing a result from the same detection, corrections and key always gives the same score. |
+| RE-9 | After an answer-key amendment (EX-10), every existing result of the form is re-marked with the new key as a new result linked to the new key version. Prior results are preserved unchanged and marked superseded. Re-marked results need approval again, and the amendment and re-marking are audited. |
 
 ### 3.6 Student identification (R4)
 

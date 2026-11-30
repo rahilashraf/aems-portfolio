@@ -137,12 +137,16 @@ unrelated job types appear. Neither is expected in this scope.
 | Original upload (PDF/PNG/JPEG) | Teacher | Personal data (names, handwriting) | Retention policy (§5.4) |
 | Normalized page image (deskewed PNG per sheet) | Worker | Same | Same |
 | Review crops | Derived on demand from the normalized image | Same | Not stored |
-| Generated PDFs | Deterministic from the exam version | Answer key is **confidential** | Not stored: regenerated on demand (§5.2) |
+| Generated PDFs | Deterministic: question paper and sheet from the exam form; answer key per key version | Answer key is **confidential** | Not stored: regenerated on demand (§5.2) |
 
 ### 5.2 Generated documents
 
 - **No storage of generated PDFs.** Question papers, answer keys and sheets are rendered on
   request from the immutable exam version and the pinned template version.
+  - The question paper and the answer sheet depend only on the exam **form**, so they are
+    byte-identical for every key version of the form, including after an answer-key amendment
+    ([domain model](domain-model.md) §3.4).
+  - The answer-key PDF is rendered per key version.
   - Determinism is a requirement (EX-7).
   - The first rendering's SHA-256 is recorded so a later rendering can be verified identical.
   - Fixed fonts, embedded and pinned; no timestamps in content; fixed PDF metadata.

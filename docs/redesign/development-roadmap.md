@@ -169,12 +169,22 @@ data built here.
 
 ## R3 — Exam builder and PDF generation
 
-**Objectives.** Requirements EX-1 to EX-9 and SH-1 to SH-6.
+**Objectives.** Requirements EX-1 to EX-9 and SH-1 to SH-6; **decide D-3** and, if accepted, EX-10.
 
 **Backend:**
 - `exams` app: `Exam`, `ExamItem`, `ExamVersion`, `ExamVersionItem`.
 - Finalize: validation, version snapshot, form token and key digest.
-- Key-only amendment, if decision D-3 is accepted.
+- **Decision gate D-3** (answer-key amendment). Present the mechanism in
+  [domain model](domain-model.md) §3.4 for owner approval in this phase. If accepted, implement
+  EX-10:
+  - key versions sharing the form's original version and QR token;
+  - version-owned `correct_index_override` items;
+  - the insert-time amendment rules;
+  - a reason, actor, previous and new key digest;
+  - `exam.key_amended` audit.
+
+  Re-marking of results follows in R4 (when results exist) and R6 (approval). If rejected, EX-10
+  and RE-9 are removed, and a wrong key requires a new exam and a reprint.
 - Template registry (`mc25`, `mc50`, `mc100`; A4) with pinned geometry hashes.
 - Deterministic PDF rendering for the question paper, answer key and sheet, with QR generation.
 - `answer_keys.view` enforced separately.
@@ -186,9 +196,15 @@ data built here.
   validation feedback.
 - Finalize confirmation explaining immutability.
 - Version view with downloads (paper, key and sheet; the key only with permission).
+- If D-3 is accepted: an "Amend answer key" flow (positions, corrected answers, required reason)
+  and a key-version history.
 
 **Integration.** E2E: build, finalize, download; verify that PDFs are deterministic (identical
-bytes or digest) and that editing a bank question does not change the version.
+bytes or digest) and that editing a bank question does not change the version. If D-3 is
+accepted, also:
+- an amendment leaves the original version, its key PDF and the question revisions unchanged;
+- the amended version's paper and sheet PDFs are byte-identical to the original's (same QR token);
+- only the key PDF differs.
 
 **Security.** Key confidentiality tests; download audit; `no-store` headers; RLS on the new
 tables.
@@ -201,7 +217,10 @@ tables.
   [OMR design](omr-design.md) §2.4. The evidence is recorded, and the geometry is frozen only
   after it.
 
-**Acceptance:** EX-1 to EX-9 and SH-1 to SH-6 met; template version 1 frozen with print evidence.
+**Acceptance:**
+- EX-1 to EX-9 and SH-1 to SH-6 met.
+- Template version 1 frozen with print evidence.
+- D-3 decided by the owner, with EX-10 met if it was accepted.
 
 **Dependencies:** R2.
 
@@ -234,7 +253,9 @@ uploaded scans produce correct, reviewable provisional results.
 - Batch upload with drag-and-drop and per-file progress.
 - Batch status with live updates by polling.
 - Rejected-sheet reasons and retake.
-- Review queue: response, student and duplicate review with crops.
+- Review queue: response, student and duplicate review with crops. Required items (uncertain
+  responses, unknown or duplicate students) are separated from optional flagged items (multiple
+  responses), per SC-10.
 - Provisional results list.
 
 **Integration:**
@@ -258,9 +279,16 @@ uploaded scans produce correct, reviewable provisional results.
 
 **Acceptance:**
 1. End-to-end upload to provisional result works.
-2. The baseline metrics are reported (not assumed).
-3. **The owner sets the release accuracy thresholds** (open decision O-7) from the baseline.
-4. Zero silent misreads on the printed and scanned subset, or a documented, approved exception
+2. The SC-10 policy holds end to end:
+   - confidently detected multiple responses score 0, stay visible in the result details and do
+     not block approval;
+   - uncertain responses award no marks and keep the result in `needs_review` until resolved.
+3. If D-3 was accepted in R3: an amendment re-marks existing provisional results as new results
+   under the new key version, keeps the previous ones as superseded, and requires no
+   reprocessing of sheets (RE-9, re-marking part).
+4. The baseline metrics are reported (not assumed).
+5. **The owner sets the release accuracy thresholds** (open decision O-7) from the baseline.
+6. Zero silent misreads on the printed and scanned subset, or a documented, approved exception
    with a fix plan.
 
 **Dependencies:** R3 (templates and PDFs), R1 (RLS) and the storage decision.
@@ -301,7 +329,7 @@ rejected with actionable reasons.
 
 ## R6 — Results and finalization
 
-**Objectives.** RE-1 to RE-8 complete; retention in place.
+**Objectives.** RE-1 to RE-8 complete, plus RE-9 if D-3 was accepted; retention in place.
 
 **Backend:**
 - Approval and reopen (audited).
@@ -309,10 +337,10 @@ rejected with actionable reasons.
 - CSV export with injection neutralization.
 - Statistics.
 - Retention settings and the `purge_scans` command.
-- The key-amendment re-mark flow, if D-3 is accepted.
+- If D-3 was accepted: re-marking approved results after an amendment (they become superseded; the new results require approval again), with `results.remarked` audit (RE-9).
 
 **Frontend:**
-- Results table per exam version.
+- Results table per exam form, showing the current key version, with earlier key versions' (superseded) results available for inspection.
 - Answer-level detail with crops.
 - Approve (single and bulk); reopen with a reason.
 - Export.
@@ -328,7 +356,10 @@ minimization in exports.
 **Testing.** Recomputation determinism; statistics against hand-computed fixtures; export
 encoding and injection tests; retention job idempotency.
 
-**Acceptance.** RE-1 to RE-8 met; retention defaults agreed by the owner and implemented.
+**Acceptance.**
+- RE-1 to RE-8 met, plus RE-9 if D-3 was accepted.
+- Approval is blocked only by required review items, never by flagged multiple responses (SC-10).
+- Retention defaults agreed by the owner and implemented.
 
 **Dependencies:** R4 (R5 optional).
 
@@ -369,7 +400,7 @@ high-severity findings.
 |---|---|
 | R1 | RLS option A, B or C (security §2) |
 | R2 | D-1 topic structure; D-2 bank visibility; A-8 exam visibility; seeding the Teacher role; edit concurrency |
-| R3 | A-2 PDF library; D-3 key amendment; D-5 marks; O-1 paper size; O-2 bubble geometry; O-3 student-number length |
-| R4 | A-3 storage; A-4 upload limits; A-5 rasterizer; D-4 per-sheet serials; D-6 detection history; O-4 multiple responses; O-5 thresholds; O-7 accuracy targets |
+| R3 | A-2 PDF library; **D-3 key amendment (decision gate)**; D-5 marks; O-1 paper size; O-2 bubble geometry; O-3 student-number length |
+| R4 | A-3 storage; A-4 upload limits; A-5 rasterizer; D-4 per-sheet serials; D-6 detection history; O-5 thresholds; O-7 accuracy targets |
 | R5 | A-6 / O-6 live viewfinder |
 | R6 | A-7 retention defaults |

@@ -48,22 +48,38 @@ The decisions below are proposed for acceptance as a set. Details are in the lin
      ([security](../redesign/security-and-tenancy.md) §2).
    - The final choice is a separate ADR in R1.
 4. **Immutable snapshots.** Questions are versioned as immutable revisions. Finalizing an exam
-   creates an immutable version that references those revisions. Later edits never change a
-   finalized exam, and the answer key is derived from the pinned revisions
-   ([domain model](../redesign/domain-model.md)).
+   creates an immutable original version that references those revisions. Later edits never
+   change a finalized version.
+   - **The key.** A version's answer key is derived from its pinned revisions plus
+     **version-owned, immutable key overrides**. An original version has none.
+   - **Amending a wrong key (decided in R3, D-3).** This creates a new immutable key version of
+     the same printed form: same revisions, order, marks, template and QR token. The original
+     version and its key are preserved. Results are re-marked as new rows, previous results are
+     kept as superseded, and everything is audited.
+   - **The question bank is never changed** by an amendment
+     ([domain model](../redesign/domain-model.md) §3.4, §3.9).
 5. **Fixed, versioned sheet templates in code.**
    - Three fixed capacities (25, 50 and 100 questions).
    - Geometry defined in a code registry, versioned and immutable once released.
    - The recognizer reads every released version, so old printouts always remain readable.
    - Dynamic layouts and database-stored templates are rejected
      ([OMR design](../redesign/omr-design.md) §2–3).
-6. **QR identifies the form only.** The QR code carries a payload version, template id and
-   version, and a random 128-bit form token for the exam version. It never carries student
-   identity, answer keys or secrets, and it is resolved only within the uploader's organization.
+6. **QR identifies the form only.** The QR code carries:
+   - a payload version;
+   - the template id and version;
+   - a random 128-bit form token for the exam **form**, which all key versions of that form share,
+     so sheets printed before an answer-key amendment remain valid.
+
+   It never carries student identity, answer keys or secrets, and it is resolved only within the
+   uploader's organization ([OMR design](../redesign/omr-design.md) §3.5).
 7. **Classical, deterministic OMR.**
    - OpenCV and NumPy, subject to R4 verification.
    - Thresholds are versioned constants calibrated per sheet.
-   - Anything uncertain goes to human review.
+   - Review policy (SC-10):
+     - **uncertain** detections award no marks and **require** review before approval;
+     - confidently detected **multiple** answers are a valid detection of an invalid response:
+       they score 0, are flagged visibly, may optionally be reviewed and corrected with an audit
+       record, and do not block approval.
    - No machine learning or AI grading.
    - Every detection and result records the recognizer, template and scoring versions.
 8. **Database-backed processing; one new worker process.** Scan processing runs in a separate

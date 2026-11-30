@@ -102,19 +102,20 @@ AEMS1|<template_key>|<template_version>|<form_token>
 |---|---|
 | `AEMS1` | Payload format version |
 | `template_key`, `template_version` | Geometry to use, so the recognizer can align before any database lookup |
-| `form_token` | 128-bit random token (26 base32 characters) identifying the **exam version** |
+| `form_token` | 128-bit random token (26 base32 characters) identifying the printed **exam form**: the exam's original version. Answer-key amendments create new key versions of the same form that share this token (§3.5) |
 
 The payload contains **no student data, no answer key, no organization name and nothing
 guessable**. Knowing a form token grants nothing: it is resolved only for an authenticated user
-within their own organization and for an upload already bound to that exam version
+within their own organization and for an upload already bound to that exam form
 ([security](security-and-tenancy.md) §4).
 
 ### 3.2 How a sheet is matched
 
-1. **Bind.** The user uploads into a batch for a chosen exam version.
-2. **Verify.** The QR code must decode, and its `form_token` must equal the batch's version
-   token; otherwise the sheet is rejected as `wrong_form`. This catches a sheet from another
-   class's exam mixed into the stack.
+1. **Bind.** The user uploads into a batch for a chosen exam form.
+2. **Verify.** The QR code must decode, and its `form_token` must equal the token of the batch's
+   form; otherwise the sheet is rejected as `wrong_form`. This catches a sheet from another
+   class's exam mixed into the stack. The check is exactly as strict after an answer-key
+   amendment: the token still identifies one printed form (§3.5).
 3. **Unreadable QR.** If the markers and geometry align perfectly with the batch's template, the
    reviewer may confirm the sheet manually ("QR damaged; layout matches"). This is an explicit
    action, never automatic.
@@ -124,7 +125,7 @@ within their own organization and for an upload already bound to that exam versi
 | Case | Detection | Outcome |
 |---|---|---|
 | The same file or image uploaded twice | SHA-256 of the normalized page bitmap, unique per organization | Rejected as duplicate, with a link to the original |
-| Two different photos of the same sheet | Same student number in the same exam version | The second sheet goes to review (`duplicate_student`). The reviewer keeps one and supersedes the other with a reason |
+| Two different photos of the same sheet | Same student number in the same exam form | The second sheet goes to review (`duplicate_student`). The reviewer keeps one and supersedes the other with a reason |
 | Two students bubbling the same number | Same as above | Review: the reviewer reassigns via the name crop |
 
 ### 3.4 Template versioning and compatibility
@@ -138,6 +139,35 @@ within their own organization and for an upload already bound to that exam versi
 - `recognizer_version` (semantic version of `scanning/omr`) is stored with every detection.
   Recognizer changes that could alter any detection on the corpus bump this version and require a
   corpus re-run (§8).
+
+### 3.5 Answer-key amendments and printed sheets
+
+An answer-key amendment (requirement EX-10; decision D-3, made in R3) corrects the key **without
+changing anything printed**. It is modelled as a new immutable key version of the same form
+([domain model](domain-model.md) §3.4).
+
+| Aspect | Original version | Amended key version |
+|---|---|---|
+| Questions, order, marks | Pinned question revisions | The same revisions, positions and marks (enforced) |
+| Template and version | As printed | Identical (enforced) |
+| QR `form_token` | Generated at finalization | **The same token**, shared through the form's original version; amendments never get a token of their own |
+| Answer key | The revisions' correct answers | The same, except version-owned overrides for the corrected positions |
+| `key_digest` | Its own key | A new digest, recording the previous one |
+| Question paper and sheet PDFs | Rendered from the form | Byte-identical to the original's |
+| Status after amendment | Preserved unchanged (its key and results remain inspectable) | Becomes the form's current key version |
+
+**Printed-sheet compatibility follows directly:**
+
+- **The printed form is unchanged.** The QR token identifies the printed form, not a particular
+  key.
+- **Sheets still match.** A sheet printed before the amendment carries the form's token, matches
+  the batch's form under the unchanged rule in §3.2, and is read with the same template version.
+  Its detection does not depend on the key, so it is never reprocessed.
+- **Marking uses the current key.** Marking uses the form's current key version. Existing results
+  are re-marked as new results and the previous ones are kept as superseded
+  ([domain model](domain-model.md) §3.9).
+- **Identification is not weakened.** A token still resolves to exactly one form in one
+  organization, and an amendment cannot change the layout, questions or positions behind it.
 
 ## 4. Processing pipeline
 
@@ -189,28 +219,35 @@ as constants of a recognizer version.
 
 ## 5. Marking
 
-- **Pure function** `score(key, responses, corrections, scoring_version)`:
-  - A *single* response equal to the key earns the question's marks.
-  - Everything else earns 0: wrong, blank, multiple and uncertain.
-  - There is no negative marking.
-- **Automatic results never contain unresolved uncertainty.** A sheet with any *uncertain*
-  response, or with an unknown or duplicate student, gets status `needs_review`.
-  *Multiple* is a confident detection (a student marked two answers). It scores 0 and is flagged
-  for visibility, but by default it does not block approval (open decision O-4).
+- **Pure function** `score(key, responses, corrections, scoring_version)`. The key is the
+  effective key of the form's current key version (§3.5). There is no negative marking.
+- **Policy per response** (requirement SC-10). It separates a *reliable detection of an invalid
+  student response* (multiple) from an *unreliable detection* (uncertain):
+
+  | Detection | Score | Manual review |
+  |---|---|---|
+  | One confidently detected correct answer | The question's full marks | Not required |
+  | One confidently detected incorrect answer | 0 | Not required |
+  | Confidently detected blank | 0 | Not required |
+  | Confidently detected **multiple** answers | 0 | **Flagged visibly; review optional.** It stays in the result details and the review list. A teacher may inspect it and apply an audited correction if the detection was wrong. It does not block approval |
+  | **Uncertain** detection | Pending: no marks until resolved | **Required.** The result is `needs_review` and cannot be approved |
+
+- **Automatic results never contain unresolved uncertainty.** A result with any *uncertain*
+  response, or a sheet with an unknown or duplicate student, is in `needs_review` until a person
+  resolves it. If the classification itself is uncertain (for example, a second bubble is only
+  partly filled), the response is *uncertain*, not *multiple*, so review is mandatory.
 - **Reproducibility:** the result stores `key_digest`, `recognizer_version` and `scoring_version`.
   Recomputing from stored inputs must reproduce the score exactly, and a test asserts this for
   the corpus.
 
 ## 6. Review workflow
 
-1. **Queue.** Each exam version has a list of sheets and results needing attention, grouped by
+1. **Queue.** Each exam form has a list of sheets and results needing attention, grouped by
    reason:
-   - uncertain responses;
-   - multiple responses;
-   - unknown student;
-   - duplicate student;
-   - QR unreadable;
-   - rejected sheets.
+   - **Required** (blocks approval of the affected result): uncertain responses; unknown student;
+     duplicate student; QR unreadable.
+   - **Optional** (flagged, never blocks approval): multiple responses.
+   - **Rejected sheets:** retake or re-upload; no result exists yet.
 2. **Response review.** The reviewer sees the question's row crop (all bubbles), the measured fill
    levels, the detected classification and the key, then picks A–E, *blank* or *multiple* and
    enters a reason. The correction is stored as a `MarkingCorrection`, and the result is
@@ -220,8 +257,8 @@ as constants of a recognizer version.
    other, with a reason.
 4. **Keyboard-first.** The reviewer can step through items with the keyboard and keep
    accessibility (WCAG 2.2 AA).
-5. **Approve.** Approval is available when no item blocks it. It is per result, or bulk for all
-   results without blocking items.
+5. **Approve.** Approval is available when no **required** item remains. Flagged multiple
+   responses do not prevent it. It is per result, or bulk for all results without required items.
 6. **Retake.** A rejected capture can be replaced by a new upload into the same batch.
 
 ## 7. Phone capture (R5)
@@ -283,7 +320,7 @@ fictional names and numbers only.
 | O-1 | A4 only, or A4 and Letter | A4 first; add Letter only for a confirmed need | R3 |
 | O-2 | Exact bubble size and spacing | Proposal in §2.3, then print tests | R3 |
 | O-3 | Student-number length | 10 columns with leading blanks allowed | R3 |
-| O-4 | Should *multiple* responses block approval? | No (score 0, flagged) | R4 |
+| O-4 | Should *multiple* responses block approval? | **Settled by the R0 review:** no. Score 0, flagged visibly, review optional (§5). Uncertain responses always require review | R0 |
 | O-5 | Classification coefficients and quality thresholds | Fit on the corpus, then freeze | R4 |
 | O-6 | Live viewfinder in R5 | Only if native capture proves insufficient in testing | R5 |
 | O-7 | Release accuracy thresholds | Set by the owner from the R4 baseline | R4 → R7 |

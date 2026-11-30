@@ -90,7 +90,11 @@ by the proxy.
 - **Not a credential.** A form token is a 128-bit random identifier. Knowing it grants nothing:
   - it is resolved only inside an authenticated request;
   - it is resolved only within the uploader's organization;
-  - it only confirms that a sheet belongs to the batch's exam version.
+  - it only confirms that a sheet belongs to the batch's exam form.
+- **Shared by key versions.** All key versions of a form (the original and any answer-key
+  amendments) share the original version's token. An amendment never issues a new token and can
+  never change the layout or questions behind one, so a token still identifies exactly one printed
+  form ([OMR design](omr-design.md) §3.5).
 - **Mismatch handling.** A token from another organization's exam behaves exactly like an unknown
   token (`wrong_form`), so no existence information leaks.
 - **Contents.** No student identity, answer key or organization name is encoded
@@ -113,7 +117,7 @@ by the proxy.
 
 | Check | Rule (proposal; final values in R4) |
 |---|---|
-| Authentication and authorization | `scans.upload`, plus the batch must belong to the organization and an exam version the user may access |
+| Authentication and authorization | `scans.upload`, plus the batch must belong to the organization and an exam form the user may access |
 | Size | ≤ 20 MiB per file; ≤ 25 files per request; hard byte cap enforced while streaming through the proxy and Django |
 | Type | Magic bytes must be PDF, PNG or JPEG. The extension and `Content-Type` are ignored. Anything else is rejected |
 | PDF | ≤ 50 pages; reject encrypted PDFs, PDFs with JavaScript or embedded files, and malformed cross-reference tables (parse in the worker, see §5.3) |
@@ -141,7 +145,7 @@ by the proxy.
 | Same student twice | Unique `(exam_version_id, student_id)` on results; the second sheet goes to review |
 | Re-submitting an API request | Idempotent creation keyed by image hash; the batch status prevents uploads into completed batches unless reopened |
 | Re-processing | Idempotent per (sheet, recognizer version) ([architecture](architecture.md) §4.2) |
-| Answer-key amendment | New version, recomputation and an audit event (domain model D-3) |
+| Answer-key amendment | A new immutable key version of the same form. Results are re-marked as new rows, previous results are kept as superseded, and an audit event is written ([domain model](domain-model.md) §3.4, §3.9; decision D-3 in R3) |
 
 ## 6. Roles and permissions
 
@@ -184,8 +188,9 @@ by the proxy.
 That is 12 codes.
 
 **Finalization** is part of `exams.manage`. A separate `exams.finalize` was considered and
-rejected for the first release, because finalization is reversible by amendment and every
-finalization is audited. Revisit if organizations need sign-off by someone other than the author.
+rejected for the first release, because every finalization is audited and its main risk, a wrong
+key, is correctable by an audited answer-key amendment (D-3) without changing the finalized
+version. Revisit if organizations need sign-off by someone other than the author.
 
 ### 6.3 Visibility (open decision A-8)
 
@@ -212,9 +217,9 @@ finalization is audited. Revisit if organizations need sign-off by someone other
 | Phase | Events |
 |---|---|
 | R2 | `question.created`, `question.revised`, `question.archived`, `question.deleted`, `subject.*`, `topic.*` |
-| R3 | `exam.created`, `exam.updated`, `exam.finalized`, `exam.key_amended`, `exam.archived`, `exam.document_downloaded` (paper, key or sheet; key downloads always recorded) |
+| R3 | `exam.created`, `exam.updated`, `exam.finalized`, `exam.key_amended` (reason, actor, previous and new key digest, changed positions), `exam.archived`, `exam.document_downloaded` (paper, key or sheet; key downloads always recorded) |
 | R4 | `student.created`, `student.imported`, `student.archived`, `scan_batch.created`, `scan.uploaded`, `scan.rejected`, `scan.reprocessed` |
-| R4/R6 | `result.corrected`, `result.student_assigned`, `sheet.superseded`, `result.approved`, `result.reopened`, `results.exported` |
+| R4/R6 | `result.corrected`, `result.student_assigned`, `sheet.superseded`, `result.approved`, `result.reopened`, `results.remarked` (after an amendment), `results.exported` |
 | R6 | `scan.purged` (retention) |
 
 Each event:
@@ -226,7 +231,7 @@ Each event:
 
 | Data | Proposal (the owner decides defaults in R6) |
 |---|---|
-| Original uploads and normalized images | Deleted N days after the exam version's results are all approved (configurable per organization) |
+| Original uploads and normalized images | Deleted N days after all of the exam form's current results are approved (configurable per organization) |
 | Detection documents, results, corrections | Kept while the exam exists (needed to explain a mark) |
 | Students | Archived, not deleted, while referenced. Hard deletion only via an explicit, audited erasure process that anonymizes the name and keeps the student number hash, decided with the owner |
 | Audit log | Unchanged (append-only; external archival remains a documented limitation) |
@@ -240,7 +245,7 @@ Purging is done by a scheduled, idempotent command, and each purge is audited.
 | A student or other unauthorized person obtains the answer key | Separate permission; no-store downloads; audit; no key in QR or sheet |
 | Cross-tenant data access through new tables | RLS (R1) + application scoping + composite FKs + isolation matrix |
 | Malicious PDF or image (parser exploits, decompression bombs) | Type sniffing, pixel limits, isolated worker with resource limits, maintained libraries |
-| Swapped or foreign sheets in a batch | QR must match the batch's version; `wrong_form` rejection |
+| Swapped or foreign sheets in a batch | QR must match the batch's exam form; `wrong_form` rejection |
 | Grade tampering after approval | Immutable corrections; approval lock; audited reopen; reproducible recomputation |
 | Silent misreads altering marks | Uncertain → review; corpus-based thresholds; CI regression job |
 | Storage enumeration or leakage | Opaque keys, private storage, no public URLs |
