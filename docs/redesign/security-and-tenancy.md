@@ -55,6 +55,17 @@ confidential exam material.
 **Option B in R1, with C evaluated in the same review.** Retrofit existing tables only where the
 cross-tenant bypass design is simple and testable.
 
+> **R1a decision checkpoint:** the full analysis is in
+> [ADR-0022](../adr/0022-postgresql-row-level-security.md) (proposed, pending approval). It covers:
+> - the evaluation of Options A, B and C;
+> - the threat model;
+> - the tenant-context transaction design;
+> - the policy template and the security invariants;
+> - the implementation plan.
+>
+> It proposes **Option B**, and evaluates Option C and keeps it as a re-evaluation trigger. The
+> requirements in this section are unchanged.
+
 ### 2.3 What adoption requires
 
 From ADR-0003, which must be implemented as written:

@@ -78,7 +78,9 @@ Backend ─▶ Frontend ─▶ Integration and testing ─▶ Independent review
 
 **Backend:**
 - Security review and **ADR: RLS decision** ([security](security-and-tenancy.md) §2), choosing
-  option A, B or C.
+  option A, B or C. Proposed as [ADR-0022](../adr/0022-postgresql-row-level-security.md) (R1a
+  decision checkpoint). R1a implementation starts only after its approval, using its plan and
+  acceptance criteria.
 - If adopted:
   - transaction-scoped tenant context middleware and a worker helper;
   - policy migrations and a template for future tenant tables;

@@ -1,6 +1,6 @@
 # ADR-0021: Product redesign — Automated Examination & Marking System
 
-- **Status:** Proposed (Phase R0, pending review)
+- **Status:** Accepted (Phase R0 approved; merged in PR #13). The RLS decision it requires is proposed in [ADR-0022](0022-postgresql-row-level-security.md)
 - **Date:** 2026-11-29
 
 ## Context
