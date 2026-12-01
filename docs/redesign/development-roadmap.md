@@ -82,10 +82,13 @@ Backend ─▶ Frontend ─▶ Integration and testing ─▶ Independent review
   decision checkpoint). R1a implementation starts only after its approval, using its plan and
   acceptance criteria.
 - If adopted:
-  - transaction-scoped tenant context middleware and a worker helper;
+  - a transaction-scoped tenant context: a dispatch-level request boundary for protected views
+    (not middleware; ADR-0022 §5.1) and a worker helper;
   - policy migrations and a template for future tenant tables;
   - fail-closed behaviour;
   - narrow audited bypasses where needed;
+  - verification of the actual database state: table inventory, catalog checks and enforcement
+    tests (ADR-0022 §11);
   - a performance check.
 - No new product tables.
 - Product description strings: the OpenAPI title and description, and the settings description.
