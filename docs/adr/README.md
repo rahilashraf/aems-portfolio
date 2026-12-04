@@ -36,4 +36,5 @@ rewritten; a change of direction is recorded in a new ADR that supersedes the ol
 | [0018](0018-invitations-and-onboarding.md) | Invitations and organization onboarding | Accepted; refined by 0019 |
 | [0019](0019-phase-1-security-hardening.md) | Phase 1 security hardening and review | Accepted (pending Batch 8 review) |
 | [0020](0020-frontend-architecture.md) | Frontend architecture (Phase 1 Frontend) | Accepted (FE-1A merged in PR #11, FE-1B in PR #12) |
-| [0021](0021-product-redesign-automated-examination-and-marking.md) | Product redesign: Automated Examination & Marking System | Proposed (Phase R0) |
+| [0021](0021-product-redesign-automated-examination-and-marking.md) | Product redesign: Automated Examination & Marking System | Accepted (Phase R0, merged in PR #13) |
+| [0022](0022-postgresql-row-level-security.md) | PostgreSQL Row-Level Security for tenant-owned product tables | Accepted (Phase R1a decision checkpoint, 2026-12-04) |

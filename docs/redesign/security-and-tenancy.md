@@ -55,6 +55,21 @@ confidential exam material.
 **Option B in R1, with C evaluated in the same review.** Retrofit existing tables only where the
 cross-tenant bypass design is simple and testable.
 
+> **R1a decision checkpoint:** the full analysis is in
+> [ADR-0022](../adr/0022-postgresql-row-level-security.md) (accepted on 2026-12-04). It covers:
+> - the evaluation of Options A, B and C;
+> - the threat model;
+> - the tenant-context transaction design, including the dispatch-level request boundary and its
+>   rollback rules (§5.1, revised after review finding R1A-001);
+> - the policy template and the security invariants;
+> - verification of PostgreSQL's actual enforcement: table inventory, catalog checks, enforcement
+>   tests and broken-configuration demonstrations (§11, revised after review finding R1A-002);
+> - the implementation plan.
+>
+> It adopts **Option B**, and evaluates Option C and keeps it as a re-evaluation trigger. The
+> requirements in this section are unchanged. "Each request transaction" in item 2 below means
+> the request boundary of protected views only; Phase 1 views keep their current transactions.
+
 ### 2.3 What adoption requires
 
 From ADR-0003, which must be implemented as written:
