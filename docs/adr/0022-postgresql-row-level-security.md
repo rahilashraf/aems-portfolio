@@ -1,10 +1,11 @@
 # ADR-0022: PostgreSQL Row-Level Security for tenant-owned product tables
 
-- **Status:** Proposed (Phase R1a decision checkpoint, pending review). Revised after review
-  findings R1A-001 (request transaction boundary, §5.1) and R1A-002 (verification of database
-  enforcement, §11). Option B is approved in principle; no implementation is authorized until this
-  revised ADR is reviewed and approved.
-- **Date:** 2026-12-01
+- **Status:** Accepted — December 4, 2026 (Phase R1a decision checkpoint). Proposed on
+  2026-12-01 and revised after review findings R1A-001 (request transaction boundary, §5.1) and
+  R1A-002 (verification of database enforcement, §11). Accepting this ADR does not by itself
+  authorize the R1a implementation, which requires its own explicit authorization and must meet
+  the acceptance criteria below.
+- **Date:** 2026-12-01 (proposed); 2026-12-04 (accepted)
 - **Baseline:** `main` @ `9dd7a8dca1b9da43da2c973694033bfc4d361d44`
 - **Resolves:** the RLS gate of ADR-0003 and
   [security and tenancy](../redesign/security-and-tenancy.md) §2 (open decision A-1)
@@ -71,7 +72,7 @@
   the first table that holds it. It needs no bypass role and does not change any verified Phase 1
   behaviour.
 
-## Decision (proposed)
+## Decision
 
 Adopt **Option B**:
 - RLS is **enabled and forced** on every tenant-owned table created from R2 onward;
@@ -684,7 +685,7 @@ unit-tested against captured catalog rows so they also run locally.
   application (fail-closed querysets, composite foreign keys, verified isolation suites), as
   today. RLS adds nothing there.
 
-## Implementation plan (not authorized until this ADR is approved)
+## Implementation plan (requires separate authorization to start)
 
 **Backend:**
 - `apps/core/tenant_context.py`:
@@ -805,7 +806,7 @@ redesign security document §2.
   - Protected views cannot stream responses until R3 defines a database-free download pattern.
   - Raw SQL and SQL injection remain out of RLS's reach.
   - The owner can still disable FORCE.
-- **Decisions this ADR asks the owner to approve:**
+- **Decisions approved by the owner on acceptance (2026-12-04):**
   1. Option B, with the Option C re-evaluation trigger.
   2. The setting name `app.current_organization_id` and the reader function.
   3. The outermost-transaction rule and the nesting behaviour.
