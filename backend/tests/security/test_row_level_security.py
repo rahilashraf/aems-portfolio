@@ -337,14 +337,26 @@ def _sources() -> Iterator[Path]:
         yield from (base / root).rglob("*.py")
 
 
+# Deliberate session-level writes, each a negative test that proves a detector fires.
+# Every entry names the file and the exact number of occurrences it may contain.
+SESSION_SETTING_ALLOWLIST = {
+    # test_request_finished_check_detects_a_leaked_context leaks the setting on purpose
+    # and resets it in ``finally``.
+    "tests/security/test_tenant_transaction_boundary.py": 1,
+}
+
+
 def test_no_session_level_tenant_settings_in_the_code_base() -> None:
+    base = Path(settings.BASE_DIR).resolve()
     this_file = Path(__file__).resolve()
-    offenders = [
-        str(path)
-        for path in _sources()
-        if path.resolve() != this_file and SESSION_SETTING.search(path.read_text())
-    ]
-    assert offenders == []
+    found: dict[str, int] = {}
+    for path in _sources():
+        if path.resolve() == this_file:
+            continue
+        count = len(SESSION_SETTING.findall(path.read_text()))
+        if count:
+            found[str(path.resolve().relative_to(base))] = count
+    assert found == SESSION_SETTING_ALLOWLIST
 
 
 def test_only_the_tenant_context_module_writes_the_setting() -> None:
