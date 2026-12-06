@@ -97,6 +97,11 @@ jobs:
       DJANGO_DB_RUNTIME_ROLE: aems_app
       # Database-privilege tests must run here, never be skipped.
       AEMS_REQUIRE_RUNTIME_ROLE_TESTS: "1"
+      # Row-level security fault tests that change role attributes (BYPASSRLS, SUPERUSER, role
+      # membership) use the service container's bootstrap superuser and revert every change
+      # (ADR-0022 §11.4). The tests only ever connect to the throwaway test database.
+      AEMS_SUPERUSER_DATABASE_URL: postgres://postgres:ci-only-superuser-password@localhost:5432/postgres  # pragma: allowlist secret
+      AEMS_REQUIRE_SUPERUSER_TESTS: "1"
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -149,6 +154,9 @@ jobs:
 
       - name: Verify runtime role privileges (audit log read/append only)
         run: make verify-runtime-privileges
+
+      - name: Verify row-level security, table inventory and runtime role (ADR-0022)
+        run: make verify-row-level-security
 
       - name: Migration drift check (application settings)
         run: make check-migrations
@@ -370,6 +378,8 @@ jobs:
             -e DJANGO_DB_RUNTIME_ROLE=aems_app aems-api python manage.py migrate --noinput
           docker exec aems-api python manage.py verify_no_default_tables
           docker exec aems-api python manage.py verify_runtime_privileges
+          docker exec -e DJANGO_DB_RUNTIME_ROLE=aems_app aems-api \
+            python manage.py verify_row_level_security
           base=http://127.0.0.1:8000
           got="$(curl -sS -o /tmp/login.json -w '%{http_code}' -H "Host: $API_HOST" \
             -H "X-Forwarded-Proto: https" -H "Content-Type: application/json" \
