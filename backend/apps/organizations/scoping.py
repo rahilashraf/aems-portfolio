@@ -24,7 +24,10 @@ from typing import Any, cast
 
 import structlog
 from django.core.exceptions import ImproperlyConfigured, ValidationError
+from django.db import transaction
 from django.db.models import QuerySet
+from django.http import HttpRequest
+from django.http.response import HttpResponseBase
 from rest_framework import exceptions, serializers
 from rest_framework.request import Request
 
@@ -32,6 +35,7 @@ from apps.accounts.models import User
 from apps.audit import services as audit
 from apps.core.api.permissions import is_authenticated
 from apps.core.net import client_ip as request_client_ip
+from apps.core.tenant_context import tenant_transaction
 
 from .models import Membership, Organization
 from .selectors import resolve_active_membership
@@ -107,6 +111,97 @@ class OrganizationScopedViewMixin:
         return self.get_scoped_queryset()
 
 
+class StreamingResponseRefused(RuntimeError):  # noqa: N818 - name fixed by ADR-0022
+    """A protected view returned a streaming response (ADR-0022 §5.1 point 10).
+
+    Streaming bodies are iterated after the tenant transaction has ended, so without tenant
+    context. Protected views refuse them; the transaction rolls back and the client gets a 500.
+    """
+
+
+class TenantTransactionViewMixin(OrganizationScopedViewMixin):
+    """Dispatch-level tenant transaction for views of row-level-security protected models.
+
+    ADR-0022 §5.1. Only views whose ``tenant_model`` declares ``row_level_security = True`` use it
+    (route meta-test); Phase 1 views keep :class:`OrganizationScopedViewMixin` and their existing
+    transaction semantics. Place it **before** the project base view class::
+
+        class ThingView(TenantTransactionViewMixin, AemsGenericAPIView):
+            tenant_model = Thing  # row_level_security = True
+
+    Request lifecycle:
+
+    1. ``initial()`` runs first, in autocommit and without tenant context: authentication,
+       membership resolution (with its committed ``tenant.access_denied`` event), permission
+       checks, throttles and tenant body-field rejection behave exactly as in Phase 1.
+    2. The handler runs inside :func:`~apps.core.tenant_context.tenant_transaction` for the
+       organization of the **resolved membership** (never a URL or body value).
+    3. A successful response is finalized and **rendered inside the transaction**, so lazy data is
+       materialized with the tenant context, then the transaction commits.
+    4. A raised exception leaves the block (rollback) before ``handle_exception()`` builds the
+       response; a returned status >= 400 is marked for rollback. Error responses are rendered
+       after the block, without tenant context.
+    5. A failure at commit is handled like any other exception: the rendered success body is
+       discarded.
+    6. Streaming responses are refused (:class:`StreamingResponseRefused`).
+
+    Constraints for handlers: ``transaction.atomic(durable=True)`` (security events) cannot run
+    inside the block; record security events after it. ``transaction.on_commit()`` callbacks run
+    without tenant context and must not query protected tables.
+    """
+
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        super().__init_subclass__(**kwargs)
+        model = cls.__dict__.get("tenant_model")
+        if model is not None and not getattr(model, "row_level_security", False):
+            msg = (
+                f"{cls.__name__}: TenantTransactionViewMixin is only for views of row-level-"
+                f"security protected models; {model.__name__} is not protected."
+            )
+            raise ImproperlyConfigured(msg)
+
+    def dispatch(self, request: HttpRequest, *args: Any, **kwargs: Any) -> HttpResponseBase:
+        view: Any = self
+        view.args = args
+        self.kwargs = kwargs
+        drf_request = view.initialize_request(request, *args, **kwargs)
+        view.request = drf_request
+        view.headers = view.default_response_headers
+
+        response: Any
+        finalized = False
+        try:
+            view.initial(drf_request, *args, **kwargs)
+            handler = self._tenant_handler(drf_request)
+            with tenant_transaction(self.membership.organization_id):
+                response = handler(drf_request, *args, **kwargs)
+                if getattr(response, "streaming", False):
+                    raise StreamingResponseRefused(
+                        "Protected views cannot return streaming responses."
+                    )
+                if response.status_code >= 400:  # noqa: PLR2004
+                    transaction.set_rollback(True)
+                else:
+                    response = view.finalize_response(drf_request, response, *args, **kwargs)
+                    finalized = True
+                    if callable(getattr(response, "render", None)) and not response.is_rendered:
+                        response.render()
+        except Exception as exc:
+            response = view.handle_exception(exc)
+            finalized = False
+        if not finalized:
+            response = view.finalize_response(drf_request, response, *args, **kwargs)
+        view.response = response
+        return cast(HttpResponseBase, response)
+
+    def _tenant_handler(self, request: Request) -> Any:
+        view: Any = self
+        method = (request.method or "").lower()
+        if method in view.http_method_names:
+            return getattr(view, method, view.http_method_not_allowed)
+        return view.http_method_not_allowed
+
+
 def reject_tenant_body_fields(request: Request) -> None:
     """Layer 2: a request body may never name the organization."""
     if request.method in ("GET", "HEAD", "OPTIONS", "DELETE"):
@@ -166,7 +261,9 @@ __all__ = [
     "ORGANIZATION_URL_KWARG",
     "TENANT_BODY_KEYS",
     "OrganizationScopedViewMixin",
+    "StreamingResponseRefused",
     "TenantScopedPrimaryKeyRelatedField",
+    "TenantTransactionViewMixin",
     "get_scoped_object_or_404",
     "reject_tenant_body_fields",
     "tenant_serializer_context",
