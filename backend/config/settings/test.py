@@ -55,6 +55,11 @@ API_PUBLIC_ENDPOINTS = (
     "test-sensitive-validation",
 )
 
+# Test-only relations of tests.fixtures_app in the table inventory (ADR-0022 §11.1).
+ROW_LEVEL_SECURITY_INVENTORY_EXTENSIONS = ("tests.fixtures_app.table_inventory",)
+# Assert after every request that no tenant context survived it (ADR-0022 §5.1 point 9).
+TENANT_CONTEXT_REQUEST_CHECK = True
+
 API_DOCS_ENABLED = True
 LOG_FORMAT = "json"
 LOGGING = build_logging_config(level="WARNING", log_format="json")

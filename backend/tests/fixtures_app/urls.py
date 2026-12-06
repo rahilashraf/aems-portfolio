@@ -8,7 +8,7 @@ from rest_framework.routers import SimpleRouter
 
 from config.urls import urlpatterns as project_urlpatterns
 
-from . import tenant_views, views
+from . import protected_views, tenant_views, views
 
 router = SimpleRouter()
 router.register("test-api/actions", views.ActionPermissionsViewSet, basename="test-actions")
@@ -53,6 +53,26 @@ urlpatterns = [
         "test-api/organizations/<uuid:org_id>/notes/<str:note_id>/",
         tenant_views.TenantNoteDetailView.as_view(),
         name="test-tenant-note",
+    ),
+    path(
+        "test-api/organizations/<uuid:org_id>/protected-parents/",
+        protected_views.ProtectedParentListView.as_view(),
+        name="test-protected-parents",
+    ),
+    path(
+        "test-api/organizations/<uuid:org_id>/protected-parents/<str:parent_id>/",
+        protected_views.ProtectedParentDetailView.as_view(),
+        name="test-protected-parent",
+    ),
+    path(
+        "test-api/organizations/<uuid:org_id>/protected-role-restricted/",
+        protected_views.ProtectedRoleRestrictedView.as_view(),
+        name="test-protected-role-restricted",
+    ),
+    path(
+        "test-api/organizations/<uuid:org_id>/protected-scenarios/<str:scenario>/",
+        protected_views.ProtectedScenarioView.as_view(),
+        name="test-protected-scenario",
     ),
     path("test-api/empty-permissions/", views.EmptyPermissionsView.as_view(), name="test-empty"),
     path("test-api/custom-permissive/", views.CustomPermissiveView.as_view(), name="test-custom"),
