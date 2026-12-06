@@ -819,3 +819,87 @@ redesign security document §2.
   8. The verification strategy of §11: database-enumerated inventory, catalog checks, enforcement
      tests, broken-configuration demonstrations, and the blocking or reported performance checks.
   9. The implementation plan and acceptance criteria above.
+
+## Implementation notes (R1a, 2026-12-06)
+
+Recorded with the R1a backend implementation. They describe how the accepted decisions were
+implemented and do not change any of them. The implementation awaits independent security review
+before merge authorization.
+
+**Where things are:**
+
+| Item | Location |
+|---|---|
+| Reader function (§2) | `apps/core/migrations/0001_tenant_context_function.py`; text identical to §2 |
+| Tenant context (§2) | `apps/core/tenant_context.py`: `tenant_transaction()`, `current_tenant()`, `TenantContextConflict`, `TenantContextNotOutermostError`, `migration_tenant_context()`, the request-finished check |
+| Policy template and operation (§4, §11.5) | `apps/core/db/row_level_security.py`: `EnableTenantRowLevelSecurity`, canonical constants |
+| Model flag and frozen Phase 1 list (§5) | `apps/organizations/tenancy.py`: `TenantScopedModel.row_level_security`, `PHASE1_APPLICATION_SCOPED_MODELS` |
+| Request boundary (§5.1) | `apps/organizations/scoping.py`: `TenantTransactionViewMixin`, `StreamingResponseRefused` |
+| Inventory (§11.1) | `apps/core/db/table_inventory.py` |
+| Catalog checks (§11.2) | `apps/core/db/row_level_security_checks.py`; `manage.py verify_row_level_security`; `make verify-row-level-security` |
+| Fixtures | `tests/fixtures_app`: `ProtectedParent`, `ProtectedChild` (migration `0003_protected_fixtures`), protected endpoints, inventory extension |
+| Tests | `tests/security/test_row_level_security.py`, `…_verification.py`, `…_migrations.py`, `…_performance.py`, `…_routes.py`, `test_tenant_transaction_boundary.py` |
+
+**Implementation details within the accepted design:**
+
+1. **Composite foreign keys.** The catalog check requires *every* foreign key from a protected
+   table to another protected table to be composite and to include `organization_id`. The
+   template therefore declares such Django foreign keys with `db_constraint=False` and adds the
+   composite key with `RunSQL` (`DEFERRABLE INITIALLY DEFERRED`), so the composite key is the only
+   database constraint.
+2. **Model flag in migrations.** Historical models in migrations do not carry class attributes,
+   so `EnableTenantRowLevelSecurity` cannot read `row_level_security`. The flag is enforced by the
+   meta-test and the catalog checks (flag ⇔ `PROTECTED` in the inventory). The operation validates
+   everything else it can: PostgreSQL, atomic migration, a non-null `organization` foreign key to
+   `organizations.Organization`, no implicit many-to-many, an existing ordinary table with
+   `organization_id uuid NOT NULL`, no existing policy, and the reader function. Unmanaged and
+   proxy models are skipped, like every Django schema operation.
+3. **Owner role.** No setting names the owner role, so the checks take the owner of
+   `django_migrations` (the role that runs migrations) as the owner role.
+4. **Phase 1 tables.** The frozen set contains `organizations_membership`,
+   `organizations_invitation`, `organizations_invitationrole`, `organizations_invitationemail`
+   (the invitation outbox, which has no `organization_id`), `rbac_role`, `rbac_role_permissions`
+   (the implicit many-to-many of role permissions) and `rbac_membershiprole`. `audit_auditlog` is
+   `EXEMPT` (ADR-0016). Everything else in the R1a database is `GLOBAL`.
+5. **Test-only relations.** The fixture tables exist only in the test database. They are
+   registered through `ROW_LEVEL_SECURITY_INVENTORY_EXTENSIONS` (test settings only). An extension
+   cannot reclassify a registered relation or add a Phase 1 table. The existing test-only
+   `TenantNote` (ADR-0015 matrix) is `EXEMPT` with a reason.
+6. **Request-finished check (§5.1 point 9)** is connected when `TENANT_CONTEXT_REQUEST_CHECK` is
+   true (test settings) or, by default, when `DEBUG` is true. It asserts after every request that
+   no tenant transaction is open and that the setting is NULL or empty.
+7. **Mixin configuration.** `TenantTransactionViewMixin` extends `OrganizationScopedViewMixin`
+   and raises `ImproperlyConfigured` at class definition if its `tenant_model` is not protected. A
+   route meta-test checks both directions over the production and test URLconfs. No production
+   route uses it in R1a.
+8. **Commit failures** raise from the end of the block and are converted by the existing Problem
+   Details handler into a 500 response; the rendered success body is discarded.
+9. **Role-attribute faults (§11.4)** run in CI with the service container's bootstrap superuser
+   (`AEMS_SUPERUSER_DATABASE_URL`, mandatory there through `AEMS_REQUIRE_SUPERUSER_TESTS`) and are
+   reverted in `finally`. Captured-catalog tests cover the same rules everywhere.
+10. **Deployment pre-flight.** The repository has no deployment pipeline. CI runs
+    `verify_row_level_security` after `migrate` in the test job and inside the production Docker
+    image; operators run it after every `migrate`, with the runtime `DATABASE_URL`, before
+    serving traffic (`SECURITY.md`).
+
+**Observations for the record (no design change):**
+
+- **§11.4, "Policy recreated `FOR SELECT` only".** PostgreSQL denies any command that no policy
+  covers once RLS is enabled. With only a `FOR SELECT` policy, cross-tenant INSERT, UPDATE and
+  DELETE therefore **fail closed**; they do not succeed as the table's "enforcement effect"
+  column states. The catalog checks still report the fault (command coverage and missing `WITH
+  CHECK`), and the test asserts the real behaviour. Correcting that table cell is left to the
+  owner, as an editorial amendment of the accepted ADR.
+- **Views under FORCE.** A view without `security_invoker` runs with its owner's rights. Because
+  the owner is bound by FORCE and the policy applies `TO PUBLIC`, such a view is still filtered by
+  the caller's tenant context today. It would leak if its owner bypassed RLS (a superuser, or an
+  owner without FORCE). The catalog check rejects such views regardless, as specified.
+- **Performance (§11.6)**, measured locally on PostgreSQL 16 with 50 organizations and 200,000
+  rows per fixture table:
+  - every representative query evaluates the reader function once, as an InitPlan;
+  - a typical tenant's list query and parent-child join use the `organization_id` index;
+  - primary-key lookups use the `(id, organization_id)` unique index.
+  Timings (best of three, reported only): list 0.24 ms with RLS against 0.21 ms
+  application-only; primary key 0.03 ms against 0.01 ms; parent-child join 4.8 ms against 0.6 ms
+  for a small tenant. For the large tenant: list 31 ms against 21 ms; join 30 ms against 73 ms.
+  CI records the same table in its job summary. No threshold is enforced, as decided.

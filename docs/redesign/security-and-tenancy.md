@@ -69,6 +69,13 @@ cross-tenant bypass design is simple and testable.
 > It adopts **Option B**, and evaluates Option C and keeps it as a re-evaluation trigger. The
 > requirements in this section are unchanged. "Each request transaction" in item 2 below means
 > the request boundary of protected views only; Phase 1 views keep their current transactions.
+>
+> **R1a implementation status:** the backend infrastructure is implemented (pending independent
+> security review and merge authorization): the reader function and transaction-local tenant
+> context, the `EnableTenantRowLevelSecurity` migration operation, the dispatch-level
+> `TenantTransactionViewMixin`, the table inventory, the `verify_row_level_security` catalog
+> checks (in CI) and the enforcement, boundary, fault, migration and performance suites. See the
+> implementation notes in ADR-0022. No product table is protected yet; R2 adds the first.
 
 ### 2.3 What adoption requires
 

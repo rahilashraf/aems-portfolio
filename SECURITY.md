@@ -114,6 +114,28 @@ enforced in the backend and, where possible, again in the database.
   that do not exist. Composite foreign keys make cross-tenant role assignments impossible even with
   raw SQL.
 
+### PostgreSQL row-level security (ADR-0022)
+
+- **Scope (Option B).** Tenant-owned product tables (R2 onward) are isolated by PostgreSQL **and**
+  by the application. Phase 1 tables (memberships, roles, invitations, audit) keep
+  application-only isolation. R1a adds the infrastructure; no product table exists yet.
+- **Policy.** Each protected table has RLS enabled and **forced** (the owner role is bound too)
+  and exactly one permissive policy, `tenant_isolation`, `FOR ALL TO PUBLIC`, with `USING` and
+  `WITH CHECK` on `organization_id = (SELECT aems_current_organization_id())`. Without a tenant
+  context nothing is readable or writable; a malformed context raises.
+- **Context.** Set only with `set_config(..., true)` inside the outermost transaction, from the
+  resolved membership (views) or the processed row (workers), never from request input.
+  Session-level settings are forbidden and scanned for. The context ends with the transaction,
+  so pooled or persistent connections cannot carry it.
+- **Request boundary.** Protected views run their handler in one transaction, render successful
+  responses before commit, roll back every error status and refuse streaming responses.
+- **Verification.** `python manage.py verify_row_level_security` (CI, and as a deployment
+  pre-flight after `migrate`, with the runtime `DATABASE_URL`) fails on any unclassified table,
+  missing or altered policy, missing FORCE, unsafe runtime privilege (`TRUNCATE` is not subject
+  to RLS), runtime role with `SUPERUSER`/`BYPASSRLS`/`CREATEROLE`/`CREATEDB` or membership of the
+  owner or a bypassing role, `CREATE` on `public`, a changed reader function, an unsafe view, or
+  an unreviewed `SECURITY DEFINER` function.
+
 ### RBAC and Owner protection
 
 - Eight catalog permissions. Owner (all permissions), Admin and Member are seeded per organization,
@@ -145,8 +167,8 @@ enforced in the backend and, where possible, again in the database.
 | Runtime (`aems_app`) | The application | Data privileges only; audit table `SELECT, INSERT`; not superuser, no `BYPASSRLS`/`CREATEROLE`/`CREATEDB`; cannot alter, drop or disable triggers |
 
 Run `migrate` as the owner with `DJANGO_DB_RUNTIME_ROLE` set (grants are re-applied after every
-migration). Verify with `python manage.py verify_runtime_privileges` using the runtime role's
-`DATABASE_URL`. Database superusers and the owner role remain able to bypass application-level
+migration). Verify with `python manage.py verify_runtime_privileges` and
+`python manage.py verify_row_level_security` using the runtime role's `DATABASE_URL`. Database superusers and the owner role remain able to bypass application-level
 controls; protect those credentials accordingly.
 
 ## Production configuration requirements
@@ -346,7 +368,8 @@ These are deliberate Phase 1 scope limits or residual risks, not open defects:
 
 | Limitation | Notes |
 |---|---|
-| No PostgreSQL row-level security | Isolation is enforced by the application, plus composite foreign keys where rows reference each other. A decision on RLS is a **Phase 2 prerequisite** before student, examination or response data is stored (ADR-0003). In the redesign roadmap this gate is **R1**, before any question-bank, exam, student, scan or result data ([redesign security](docs/redesign/security-and-tenancy.md) §2). |
+| No row-level security on Phase 1 tables | ADR-0022 (Option B) protects product tables only. Memberships, roles, invitations and the audit log keep application-level isolation plus composite foreign keys. Option C (retrofitting them) remains a re-evaluation trigger. |
+| Row-level security limits | The owner role (migrations) can still alter or drop policies and disable FORCE; `verify_row_level_security` detects it but cannot prevent it. RLS does not cover foreign-key checks (composite keys do) or `TRUNCATE` (the runtime role must not hold it). Security events and `on_commit()` callbacks of protected operations run outside the tenant context. |
 | Tenant reassignment of unreferenced rows | Application-level only; raw SQL by a privileged database role could move a row that nothing references. |
 | Database superuser and owner role | Can bypass triggers and privileges. The audit log is tamper-resistant against the application, not against database administrators; hash chaining and external archival are deferred. |
 | No MFA, SSO or account lockout notifications | Out of scope for Phase 1. |

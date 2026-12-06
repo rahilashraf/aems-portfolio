@@ -287,7 +287,9 @@ organizations ([ADR-0003](docs/adr/0003-tenant-isolation.md),
   [Invitations and onboarding](#invitations-and-onboarding)); there is **no manual activation**.
   Platform administrators can suspend an active organization, which closes its
   tenant APIs immediately. Reactivation is not available yet (it needs a verified Owner).
-- **Row-level security** is deferred to Phase 2, behind a security review (ADR-0003).
+- **Row-level security** ([ADR-0022](docs/adr/0022-postgresql-row-level-security.md), Option B):
+  the R1a infrastructure is in place for product tables (R2 onward). Phase 1 tables keep
+  application-only isolation (see [Row-level security](#row-level-security-for-product-tables)).
 
 | Endpoint | Purpose | Access |
 |---|---|---|
@@ -312,6 +314,46 @@ meta-test (`apps/organizations/tests/test_route_coverage.py`) fails for routes t
 **Tests.** `apps/organizations/tests/` contains the tenant-isolation matrix and the route
 meta-test. Active organizations in tests come from a test-only fixture, because production code
 cannot activate one.
+
+### Row-level security for product tables
+
+Product tables (question bank, exams, students, scans, results; R2 onward) are isolated by
+PostgreSQL row-level security **and** by the application ([ADR-0022](docs/adr/0022-postgresql-row-level-security.md)).
+R1a provides the infrastructure only; no product table exists yet.
+
+- **Tenant context.** `apps.core.tenant_context.tenant_transaction(organization_id)` opens the
+  outermost transaction and sets `app.current_organization_id` transaction-locally. The value is
+  gone after commit or rollback. Session-level settings are forbidden (a test scans for them).
+  Nested calls for the same organization are no-ops; another organization raises
+  `TenantContextConflict`; a call inside any other open transaction raises.
+- **Views.** Views of protected models use `TenantTransactionViewMixin` (instead of
+  `OrganizationScopedViewMixin`). It authenticates and resolves the membership first, runs the
+  handler in one tenant transaction for the **membership's** organization, renders successful
+  responses before commit, rolls back every error status, and refuses streaming responses.
+  Record security events after the block; `on_commit()` callbacks run without tenant context.
+- **A new protected table** (one migration, `atomic = True`):
+  1. the model inherits `TenantScopedModel` and sets `row_level_security = True`;
+  2. references to other protected models use `db_constraint=False` plus a composite
+     `(x_id, organization_id)` foreign key added with `RunSQL`, targeting a
+     `UniqueConstraint(fields=["id", "organization"])`; many-to-many relations use explicit,
+     protected through models;
+  3. the migration depends on `("core", "0001_tenant_context_function")` and ends with
+     `EnableTenantRowLevelSecurity("Model")` from `apps.core.db.row_level_security`;
+  4. the table is registered as `PROTECTED` in `apps/core/db/table_inventory.py`;
+  5. data migrations use `migration_tenant_context(schema_editor, organization_id)`, one
+     organization at a time (FORCE applies to the owner role too).
+  The fixture models `ProtectedParent` and `ProtectedChild` in `backend/tests/fixtures_app` follow
+  this template.
+- **Verification.** `make verify-row-level-security` (`manage.py verify_row_level_security`, run
+  with the runtime `DATABASE_URL` after every `migrate`) checks the catalog: every relation is
+  classified, each protected table has RLS enabled and forced with exactly the canonical policy,
+  the tenant index, composite foreign keys, owner and runtime privileges, the runtime role's
+  attributes and memberships, the reader function and `SECURITY DEFINER` functions. Every new table
+  must be classified in the inventory, or the command and the test suite fail.
+- **Tests.** `backend/tests/security/test_row_level_security*.py` and
+  `test_tenant_transaction_boundary.py`. They require `AEMS_RUNTIME_DATABASE_URL` (set by
+  `make test`). The role-attribute fault tests also need a superuser URL in
+  `AEMS_SUPERUSER_DATABASE_URL` (CI provides it; locally they are skipped without it).
 
 ## Roles and permissions
 
@@ -512,10 +554,10 @@ push to `main`, with no path filters ([ADR-0011](docs/adr/0011-continuous-integr
 | Check | Contents |
 |---|---|
 | Lint & type check | ruff, ruff format, strict mypy, hygiene hooks |
-| Tests & migrations | PostgreSQL 17, owner and runtime roles (neither superuser), fresh migrate as owner, no default auth tables, runtime privileges verified, migration drift, full suite with 90% branch coverage (including runtime-role privilege tests), coverage artifact |
+| Tests & migrations | PostgreSQL 17, owner and runtime roles (neither superuser), fresh migrate as owner, no default auth tables, runtime privileges and row-level security verified, migration drift, full suite with 90% branch coverage (including runtime-role privilege, row-level security and superuser fault tests), coverage artifact |
 | Security | Bandit, pip-audit, detect-secrets, production `check --deploy` |
 | API contract | OpenAPI generation, validation and drift check |
-| Docker image | clean build of the committed Dockerfile, non-root, container becomes `healthy`, endpoint behaviour, password reset and initial Owner onboarding through Mailpit, audit and RBAC database safeguards |
+| Docker image | clean build of the committed Dockerfile, non-root, container becomes `healthy`, endpoint behaviour, password reset and initial Owner onboarding through Mailpit, audit and RBAC database safeguards, row-level security verification |
 | Backend CI result | passes only if every job above passed (recommended required check) |
 
 ## Frontend
