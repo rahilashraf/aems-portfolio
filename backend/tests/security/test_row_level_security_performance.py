@@ -13,10 +13,21 @@
 representative queries of a typical tenant (paginated list with ordering, primary-key lookup,
 parent-child join) use an index whose condition includes ``organization_id``.
 
-**Reported, never blocking:** ``EXPLAIN (ANALYZE, BUFFERS)`` timings with RLS against an
-application-only baseline (the owner with FORCE lifted in a rolled-back transaction and an explicit
-``organization_id`` filter). Written to the CI job summary when ``GITHUB_STEP_SUMMARY`` is set, and
-printed. No timing threshold is asserted: ADR-0022 leaves the threshold to review.
+**Reported, never blocking:** ``EXPLAIN (ANALYZE, BUFFERS)`` timings of three shapes:
+
+- *RLS only*: the query has no ``organization_id`` predicate; the policy supplies
+  ``organization_id = $InitPlan``, a value unknown at plan time, so the planner uses a generic
+  row estimate (rows / distinct organizations) for every tenant;
+- *RLS + application filter*: the production shape, since ``for_organization()`` stays mandatory
+  and adds a literal ``organization_id``, which lets the planner use the tenant's statistics;
+- *application-only baseline*: the owner with FORCE lifted in a rolled-back transaction and the
+  same literal filter.
+
+Review finding R1A-006 showed that differences between the first and the other two come from the
+plan-time row estimate, not from evaluating the policy (see ADR-0022, implementation notes).
+The ratio compares the production shape with the baseline. Written to the CI job summary when
+``GITHUB_STEP_SUMMARY`` is set, and printed. No timing threshold is asserted: ADR-0022 leaves the
+threshold to review.
 """
 
 import json
@@ -56,7 +67,7 @@ QUERIES = {
         [],
     ),
 }
-BASELINE_FILTER = {
+APPLICATION_FILTER = {
     "list (ordered, paginated)": (
         f"SELECT id, title FROM {PARENT} WHERE organization_id = %s "  # noqa: S608
         "ORDER BY title LIMIT 20 OFFSET 20",
@@ -230,16 +241,20 @@ def test_timing_comparison_is_reported(dataset: Dataset, runtime_dsn: str) -> No
         f"Fixture: {ORGANIZATIONS} organizations, "
         f"{LARGE_TENANT_ROWS + SMALL_TENANT_ROWS * (ORGANIZATIONS - 1):,} rows per table.",
         "",
-        "| Tenant | Query | RLS (ms) | Application-only baseline (ms) | Ratio | RLS scans |",
-        "|---|---|---:|---:|---:|---|",
+        "| Tenant | Query | RLS only (ms) | RLS + application filter (ms) "
+        "| Application-only baseline (ms) | Ratio | RLS-only scans |",
+        "|---|---|---:|---:|---:|---:|---|",
     ]
     for label, tenant in (("small", dataset.small[0]), ("large", dataset.large)):
         rls = _timings(runtime_dsn, tenant, QUERIES, as_owner_baseline=False)
-        baseline = _timings(runtime_dsn, tenant, BASELINE_FILTER, as_owner_baseline=True)
+        filtered = _timings(runtime_dsn, tenant, APPLICATION_FILTER, as_owner_baseline=False)
+        baseline = _timings(runtime_dsn, tenant, APPLICATION_FILTER, as_owner_baseline=True)
         for name, (ms, root) in rls.items():
-            base = baseline[name][0]
-            ratio = ms / base if base else float("nan")
-            lines.append(f"| {label} | {name} | {ms:.2f} | {base:.2f} | {ratio:.2f} | {root} |")
+            both, base = filtered[name][0], baseline[name][0]
+            ratio = both / base if base else float("nan")
+            lines.append(
+                f"| {label} | {name} | {ms:.2f} | {both:.2f} | {base:.2f} | {ratio:.2f} | {root} |"
+            )
     report = "\n".join(lines) + "\n"
     summary = os.environ.get("GITHUB_STEP_SUMMARY")
     if summary:
