@@ -24,7 +24,7 @@ import psycopg
 import pytest
 from django.core.exceptions import ImproperlyConfigured
 from django.core.management import CommandError, call_command
-from django.db import InternalError, connection, models, transaction
+from django.db import InternalError, ProgrammingError, connection, models, transaction
 from django.test.utils import isolate_apps
 
 from apps.core.db import row_level_security_checks as checks
@@ -187,18 +187,40 @@ def test_dropped_policy_is_reported_and_fails_closed(data: Data) -> None:
 
 
 def test_select_only_policy_is_reported_and_writes_fail_closed(data: Data) -> None:
+    """R1A-003 (ADR-0022 §11.4): a ``FOR SELECT``-only policy authorizes no write.
+
+    Once RLS is enabled, a command that no policy covers is denied by default. With only a
+    ``FOR SELECT`` policy and tenant context A, reads are filtered, and INSERT (for A or for B)
+    raises while UPDATE and DELETE (of A's or B's rows) affect no row. The verifier still rejects
+    the configuration, because it is not the canonical ``FOR ALL`` policy with ``WITH CHECK``.
+    """
     with fault(
         f"DROP POLICY {POLICY_NAME} ON {PARENT}",
         f"CREATE POLICY {POLICY_NAME} ON {PARENT} FOR SELECT "
         "USING (organization_id = (SELECT aems_current_organization_id()))",
     ):
-        assert reported("covers command 'r' only")
-        assert reported("has no WITH CHECK expression")
-        assert owner_titles(data.org_a.pk) == {"a-1"}
-        # PostgreSQL denies commands no policy covers: writes fail closed (still reported).
+        assert reported(f"{PARENT}: {POLICY_NAME} covers command 'r' only")
+        assert reported(f"{PARENT}: {POLICY_NAME} has no WITH CHECK expression")
+        assert owner_titles(data.org_a.pk) == {"a-1"}  # sets context A; reads are filtered
+        update = f"UPDATE {PARENT} SET title = 'x'"  # noqa: S608 - constant table name
+        delete = f"DELETE FROM {PARENT}"  # noqa: S608 - constant table name
         with connection.cursor() as cursor:
-            cursor.execute(f"UPDATE {PARENT} SET title = 'x'")  # noqa: S608
-            assert cursor.rowcount == 0
+            for command in (update, delete):
+                for organization in (data.org_a.pk, data.org_b.pk, None):
+                    if organization is None:  # every row, both tenants
+                        cursor.execute(command)
+                    else:
+                        cursor.execute(command + " WHERE organization_id = %s", [organization])
+                    assert cursor.rowcount == 0, (command, organization)
+        for organization in (data.org_a, data.org_b):
+            with (
+                pytest.raises(ProgrammingError, match="row-level security"),
+                transaction.atomic(),
+            ):
+                ProtectedParent.objects.create(organization=organization, title="planted")
+        assert owner_titles(data.org_a.pk) == {"a-1"}
+        assert owner_titles(data.org_b.pk) == {"b-1"}
+    assert problems() == []  # the fault was rolled back
 
 
 def test_policy_without_with_check_is_reported(data: Data) -> None:
