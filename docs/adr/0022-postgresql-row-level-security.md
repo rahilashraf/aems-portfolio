@@ -590,7 +590,7 @@ missing denial.
 | `ALTER TABLE … DISABLE ROW LEVEL SECURITY` | RLS enabled | Cross-tenant rows visible |
 | `ALTER TABLE … NO FORCE ROW LEVEL SECURITY` | RLS forced | Owner sees every row |
 | `DROP POLICY tenant_isolation` | exactly one policy | With RLS on and no policy: everything denied (fails closed, still reported) |
-| Policy recreated `FOR SELECT` only | command coverage | Cross-tenant INSERT, UPDATE, DELETE succeed |
+| Policy recreated `FOR SELECT` only | command coverage | No policy authorizes writes, so PostgreSQL denies them for every tenant, the current one included: INSERT raises, UPDATE and DELETE affect no row (fails closed, still reported)¹ |
 | Policy without `WITH CHECK` (`USING` only) | `WITH CHECK` present | Reported even though PostgreSQL would reuse `USING` (the template must be explicit) |
 | Extra permissive policy `USING (true)` | exactly one policy | Cross-tenant rows visible |
 | Policy scoped `TO` another role | role scope | No policy applies to the runtime role or the owner, so both are denied by default (fails closed, still reported) |
@@ -599,6 +599,12 @@ missing denial.
 | Implicit many-to-many table, or an unregistered table | inventory | — |
 | View over the fixture table without `security_invoker` | views | Rows visible through the view |
 | Reader function replaced (for example returning a constant) | reader function | — |
+
+¹ Corrected on 2026-12-07 (review finding R1A-003). The cell previously said that cross-tenant
+INSERT, UPDATE and DELETE succeed. That was factually wrong: once RLS is enabled, a command that
+no policy covers is denied by default. The requirement is unchanged: a protected table has
+exactly the canonical `FOR ALL` policy with both `USING` and `WITH CHECK` (§4), and the catalog
+checks reject a `FOR SELECT`-only policy (command coverage and missing `WITH CHECK`).
 
 Faults on **role attributes** (`BYPASSRLS`, `SUPERUSER`, role membership) need a role with
 `CREATEROLE`, which the owner does not have. They are demonstrated in CI with the PostgreSQL
@@ -834,7 +840,7 @@ before merge authorization.
 | Tenant context (§2) | `apps/core/tenant_context.py`: `tenant_transaction()`, `current_tenant()`, `TenantContextConflict`, `TenantContextNotOutermostError`, `migration_tenant_context()`, the request-finished check |
 | Policy template and operation (§4, §11.5) | `apps/core/db/row_level_security.py`: `EnableTenantRowLevelSecurity`, canonical constants |
 | Model flag and frozen Phase 1 list (§5) | `apps/organizations/tenancy.py`: `TenantScopedModel.row_level_security`, `PHASE1_APPLICATION_SCOPED_MODELS` |
-| Request boundary (§5.1) | `apps/organizations/scoping.py`: `TenantTransactionViewMixin`, `StreamingResponseRefused` |
+| Request boundary (§5.1) | `apps/organizations/scoping.py`: `TenantTransactionViewMixin`, `StreamingResponseRefused`, `ErrorResponseQueryRefused` |
 | Inventory (§11.1) | `apps/core/db/table_inventory.py` |
 | Catalog checks (§11.2) | `apps/core/db/row_level_security_checks.py`; `manage.py verify_row_level_security`; `make verify-row-level-security` |
 | Fixtures | `tests/fixtures_app`: `ProtectedParent`, `ProtectedChild` (migration `0003_protected_fixtures`), protected endpoints, inventory extension |
@@ -885,11 +891,8 @@ before merge authorization.
 **Observations for the record (no design change):**
 
 - **§11.4, "Policy recreated `FOR SELECT` only".** PostgreSQL denies any command that no policy
-  covers once RLS is enabled. With only a `FOR SELECT` policy, cross-tenant INSERT, UPDATE and
-  DELETE therefore **fail closed**; they do not succeed as the table's "enforcement effect"
-  column states. The catalog checks still report the fault (command coverage and missing `WITH
-  CHECK`), and the test asserts the real behaviour. Correcting that table cell is left to the
-  owner, as an editorial amendment of the accepted ADR.
+  covers once RLS is enabled, so writes **fail closed**. The table cell was corrected on
+  2026-12-07 (R1A-003, factual correction; see the review corrections below).
 - **Views under FORCE.** A view without `security_invoker` runs with its owner's rights. Because
   the owner is bound by FORCE and the policy applies `TO PUBLIC`, such a view is still filtered by
   the caller's tenant context today. It would leak if its owner bypassed RLS (a superuser, or an
@@ -902,4 +905,70 @@ before merge authorization.
   Timings (best of three, reported only): list 0.24 ms with RLS against 0.21 ms
   application-only; primary key 0.03 ms against 0.01 ms; parent-child join 4.8 ms against 0.6 ms
   for a small tenant. For the large tenant: list 31 ms against 21 ms; join 30 ms against 73 ms.
-  CI records the same table in its job summary. No threshold is enforced, as decided.
+  CI records the same table in its job summary. No threshold is enforced, as decided. These
+  first figures compared unlike query shapes; R1A-006 below explains them.
+
+### Review corrections (R1a, 2026-12-07)
+
+Findings of the independent security review of the R1a implementation. None changes an accepted
+decision; R1A-003 is a factual correction of §11.4.
+
+- **R1A-003, §11.4 `FOR SELECT`-only policy.** The table cell is corrected (footnote there).
+  Proven on PostgreSQL 16.15 with a scratch table and in
+  `test_select_only_policy_is_reported_and_writes_fail_closed`: with the fault and tenant context
+  A, reads return only A's rows, INSERT for A and for B raise `new row violates row-level security
+  policy`, and UPDATE and DELETE of A's rows, B's rows or all rows affect no row. The catalog
+  checks still reject the policy (command coverage and missing `WITH CHECK`).
+- **R1A-004, `filelock`.** The lock moved from 4.2.12 (30 advisories, all fixed in 4.3.0) to
+  **4.3.0**, the first fixed release and the newest patch release at least 14 days old (released
+  2026-11-22), so no dependency-age exception is needed. An earlier commit of this pull request had
+  locked 4.3.3 (released 2026-12-04); it is superseded. `filelock` is a development-only
+  transitive dependency (pre-commit through virtualenv and python-discovery; pip-audit's cache).
+  Its PyPI files carry Trusted Publishing provenance from `tox-dev/filelock`, and it satisfies every
+  dependent's constraint. `pyproject.toml` is unchanged.
+- **R1A-005, lazy error responses (§5.1 point 6).** Error responses are rendered after the block,
+  without tenant context, as specified. A handler that put lazy data (a queryset, or a generator
+  that queries) into an error body would have run that query after the rollback; RLS returned no
+  rows, so the body silently claimed an empty result. The mixin now renders error responses itself,
+  still after the block, with a database execute-wrapper that refuses every query on every
+  connection (`ErrorResponseQueryRefused`). The SQL never runs; the client receives the generic
+  500 Problem Details response and the cause is logged server-side. Materialized error bodies,
+  including generators that do not query, render unchanged. The transaction boundary, rollback
+  rules and Phase 1 views are unchanged.
+- **R1A-006, small-tenant join.** Reproduced on PostgreSQL 16.15 (50 organizations; 200,000 rows
+  per fixture table, one tenant with 151,000 and 49 with 1,000; default configuration with
+  `work_mem` 4 MB and `jit` on) over 40 interleaved repetitions per variant, with no-RLS
+  variants run as the bootstrap superuser so they could be interleaved. Medians (p10 to p90):
+
+  | Parent-child join | Small tenant | Large tenant |
+  |---|---:|---:|
+  | RLS only (benchmark query, no `organization_id` predicate) | 3.51 ms (3.28–4.43) | 30.2 ms |
+  | No RLS, `organization_id = (SELECT $1)` on both tables | 3.44 ms (3.24–4.43) | 30.8 ms |
+  | RLS + application filter (production shape) | 0.69 ms (0.66–0.78) | 85.0 ms |
+  | No RLS, literal filter (previous baseline) | 0.57 ms (0.53–0.64) | 82.3 ms |
+  | No RLS, literal filter on both tables | 0.55 ms (0.52–0.61) | 81.5 ms |
+
+  - **Cause: the plan-time row estimate, not RLS.** The policy compares `organization_id` with an
+    InitPlan parameter, unknown when the plan is made, so the planner estimates 4,000 rows per
+    tenant (rows divided by distinct organizations) instead of using the tenant's statistics.
+    For the small tenant (1,000 rows) that estimate selects a parallel Gather Merge, whose worker
+    start-up accounts for most of the 3.5 ms, and a nested loop with 51 index probes (227
+    buffers). A literal value selects a hash join without workers (31 buffers). A query without
+    RLS but with `(SELECT $1)` reproduces the same plan and time exactly.
+  - **Policy evaluation is not involved.** In every plan the reader function is an InitPlan
+    evaluated once (`loops=1`); index conditions use `organization_id = $0`.
+  - **Production queries carry the literal.** `for_organization()` stays mandatory, so ORM queries
+    include `organization_id = <value>`, and PostgreSQL combines it with the policy into a one-time
+    filter. That shape plans like the baseline: +0.12 ms on the small join.
+  - **Remaining RLS cost.** The one-time filter is a `Result` node through which every scanned
+    row passes: about 40 ns per row. It is visible only when a query scans a large tenant without
+    a selective index, for example the large tenant's ordered list: 30.3 ms against 24.2 ms (the
+    same plan and buffers otherwise).
+  - **Large-tenant join.** The generic estimate happens to favour a nested loop that stops at
+    `LIMIT 50` (30 ms), whereas the literal plan hash-joins the whole tenant (82 ms). This is
+    planner behaviour on this fixture, not an RLS effect.
+  - **Outcome.** No material RLS regression. Nothing was changed in the policy, indexes or
+    configuration. The CI report now shows the production shape (*RLS + application filter*) next
+    to *RLS only* and the baseline. Product tables in R2 should index their ordered list queries
+    with keys leading with `organization_id`; that is a per-query design decision for R2 and is
+    not part of R1a.
