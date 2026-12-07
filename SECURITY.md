@@ -128,7 +128,9 @@ enforced in the backend and, where possible, again in the database.
   Session-level settings are forbidden and scanned for. The context ends with the transaction,
   so pooled or persistent connections cannot carry it.
 - **Request boundary.** Protected views run their handler in one transaction, render successful
-  responses before commit, roll back every error status and refuse streaming responses.
+  responses before commit, roll back every error status and refuse streaming responses. Error
+  responses are rendered after the rollback with every database query refused, so lazy data in
+  an error body becomes a generic 500 instead of a query outside the transaction.
 - **Verification.** `python manage.py verify_row_level_security` (CI, and as a deployment
   pre-flight after `migrate`, with the runtime `DATABASE_URL`) fails on any unclassified table,
   missing or altered policy, missing FORCE, unsafe runtime privilege (`TRUNCATE` is not subject

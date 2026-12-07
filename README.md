@@ -330,6 +330,8 @@ R1a provides the infrastructure only; no product table exists yet.
   `OrganizationScopedViewMixin`). It authenticates and resolves the membership first, runs the
   handler in one tenant transaction for the **membership's** organization, renders successful
   responses before commit, rolls back every error status, and refuses streaming responses.
+  Error bodies must be materialized in the handler: they are rendered after the rollback, and
+  any database query there is refused (`ErrorResponseQueryRefused`, a 500).
   Record security events after the block; `on_commit()` callbacks run without tenant context.
 - **A new protected table** (one migration, `atomic = True`):
   1. the model inherits `TenantScopedModel` and sets `row_level_security = True`;

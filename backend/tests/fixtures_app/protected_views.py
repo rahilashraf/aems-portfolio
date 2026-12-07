@@ -131,6 +131,29 @@ class ProtectedScenarioView(TenantTransactionViewMixin, AemsGenericAPIView):
         if scenario in ("return-400", "return-404", "return-409", "return-500"):
             _write(self, title)
             return Response({"returned": True}, status=int(scenario.removeprefix("return-")))
+        if scenario == "return-400-lazy":
+            # Lazy data in an error body: evaluated only when the error response is rendered,
+            # which happens after the rollback, without tenant context.
+            _write(self, title)
+            unscoped = ProtectedParent.objects.order_by("title").values_list("title", flat=True)
+            return Response({"titles": unscoped}, status=status.HTTP_400_BAD_REQUEST)
+        if scenario == "return-404-lazy":
+            _write(self, title)
+            queryset = ProtectedParent.objects.for_organization(self.organization)
+            return Response({"titles": queryset.values_list("title", flat=True)}, status=404)
+        if scenario == "return-400-generator":
+            _write(self, title)
+
+            def titles() -> Any:
+                OBSERVED["generator_started"] = True
+                for parent in ProtectedParent.objects.order_by("title"):
+                    yield parent.title
+
+            return Response({"titles": titles()}, status=status.HTTP_400_BAD_REQUEST)
+        if scenario == "return-400-plain-generator":
+            # Deferred data that needs no database access is rendered normally.
+            _write(self, title)
+            return Response({"codes": (code for code in ("a", "b"))}, status=400)
         if scenario == "unexpected":
             _write(self, title)
             raise RuntimeError("unexpected failure inside a protected handler")

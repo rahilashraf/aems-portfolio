@@ -13,6 +13,8 @@ import pytest
 from django.core.exceptions import ImproperlyConfigured
 from django.db import connection
 from psycopg.pq import TransactionStatus
+from rest_framework.renderers import JSONRenderer
+from rest_framework.response import Response
 
 from apps.audit.models import AuditLog
 from apps.audit.services import record_security_event
@@ -27,7 +29,7 @@ from apps.core.tenant_context import (
     tenant_transaction,
 )
 from apps.organizations.models import Organization
-from apps.organizations.scoping import TenantTransactionViewMixin
+from apps.organizations.scoping import ErrorResponseQueryRefused, TenantTransactionViewMixin
 from apps.organizations.tenancy import TenantQuerySet
 from tests.fixtures_app import protected_views
 from tests.fixtures_app.models import ProtectedParent, TenantNote
@@ -305,6 +307,81 @@ def test_lazy_data_is_rendered_inside_the_transaction(
     response = api(world.carol).get(scenario_url(world.org_a, scenario))
     assert response.status_code == 200
     assert response.json() == {"titles": ["a-1", "a-2"]}
+
+
+@pytest.fixture
+def completed_parent_reads() -> Iterator[list[str]]:
+    """SELECTs on the protected parent table that actually reached the database."""
+    executed: list[str] = []
+
+    def record(execute: Any, sql: str, params: Any, many: bool, context: Any) -> Any:
+        result = execute(sql, params, many, context)
+        if sql.lstrip().upper().startswith("SELECT") and "fixtures_app_protectedparent" in sql:
+            executed.append(sql)
+        return result
+
+    with connection.execute_wrapper(record):
+        yield executed
+
+
+@pytest.mark.parametrize("scenario", ["return-400-lazy", "return-404-lazy", "return-400-generator"])
+def test_lazy_error_responses_are_refused_without_querying(
+    world: Any, api: Callable[..., Any], scenario: str, completed_parent_reads: list[str]
+) -> None:
+    """R1A-005: error bodies are rendered after the rollback; lazy data must not query there."""
+    api(world.alice).post(parents_url(world.org_a), {"title": "a-1"})
+    api(world.bob).post(parents_url(world.org_b), {"title": "b-1"})
+    completed_parent_reads.clear()
+
+    response = api(world.alice).post(scenario_url(world.org_a, scenario))
+
+    assert response.status_code == 500
+    assert response["Content-Type"] == PROBLEM_CONTENT_TYPE
+    body = response.json()
+    assert body["code"] == "internal_error"
+    assert body["detail"] == "An unexpected error occurred."
+    assert "titles" not in body
+    assert "a-1" not in response.content.decode()
+    assert "b-1" not in response.content.decode()
+    # The lazy query was refused before it ran: no read of the protected table completed after
+    # the handler's write (the request reads nothing else from it).
+    assert completed_parent_reads == []
+    if scenario == "return-400-generator":
+        assert protected_views.OBSERVED["generator_started"] is True  # iterated, then refused
+    assert stored_titles(world.org_a) == {"a-1"}  # the handler's write rolled back
+    assert stored_titles(world.org_b) == {"b-1"}
+    assert_connection_clean()
+
+
+def test_materialized_error_responses_render_normally(
+    world: Any, api: Callable[..., Any], completed_parent_reads: list[str]
+) -> None:
+    """Deferred data that needs no database access, and plain error bodies, are unchanged."""
+    response = api(world.alice).post(scenario_url(world.org_a, "return-400-plain-generator"))
+    assert response.status_code == 400
+    assert response.json() == {"codes": ["a", "b"]}
+    plain = api(world.alice).post(scenario_url(world.org_a, "return-400"))
+    assert plain.status_code == 400
+    assert plain.json() == {"returned": True}
+    raised = api(world.alice).post(scenario_url(world.org_a, "validation"))
+    assert raised.status_code == 400
+    assert raised["Content-Type"] == PROBLEM_CONTENT_TYPE
+    assert raised.json()["errors"]
+    assert completed_parent_reads == []
+    assert stored_titles(world.org_a) == set()  # every write rolled back
+    assert_connection_clean()
+
+
+def test_error_rendering_guard_is_removed_after_rendering(world: Any) -> None:
+    """The guard refuses the query while rendering and is removed afterwards."""
+    response = Response({"titles": ProtectedParent.objects.values_list("title", flat=True)})
+    response.accepted_renderer = JSONRenderer()
+    response.accepted_media_type = "application/json"
+    response.renderer_context = {}  # type: ignore[attr-defined]  # set by finalize_response
+    with pytest.raises(ErrorResponseQueryRefused):
+        TenantTransactionViewMixin._render_without_database(response)
+    assert connection.execute_wrappers == []
+    ProtectedParent.objects.count()  # queries work again once rendering is over
 
 
 def test_on_commit_callbacks_run_without_tenant_context(

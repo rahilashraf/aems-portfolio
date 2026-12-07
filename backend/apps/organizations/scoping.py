@@ -20,11 +20,12 @@ Every tenant endpoint lives under ``/api/v1/organizations/{org_id}/…`` and use
    belonging to organization A used under organization B's URL is "not found".
 """
 
+from contextlib import ExitStack
 from typing import Any, cast
 
 import structlog
 from django.core.exceptions import ImproperlyConfigured, ValidationError
-from django.db import transaction
+from django.db import connections, transaction
 from django.db.models import QuerySet
 from django.http import HttpRequest
 from django.http.response import HttpResponseBase
@@ -119,6 +120,23 @@ class StreamingResponseRefused(RuntimeError):  # noqa: N818 - name fixed by ADR-
     """
 
 
+class ErrorResponseQueryRefused(RuntimeError):  # noqa: N818 - parallel to StreamingResponseRefused
+    """An error response of a protected view tried to query the database while rendering.
+
+    Error responses are rendered after the tenant transaction has rolled back, without tenant
+    context (ADR-0022 §5.1 point 6), so their bodies must be fully materialized. Lazy data (a
+    queryset, or a generator that queries) is refused before its SQL runs; the client gets a
+    generic 500 and the cause is logged server-side.
+    """
+
+
+def _refuse_query(*_args: Any, **_kwargs: Any) -> Any:
+    raise ErrorResponseQueryRefused(
+        "Error responses of protected views are rendered without tenant context and must not "
+        "query the database; materialize the data in the handler."
+    )
+
+
 class TenantTransactionViewMixin(OrganizationScopedViewMixin):
     """Dispatch-level tenant transaction for views of row-level-security protected models.
 
@@ -140,7 +158,9 @@ class TenantTransactionViewMixin(OrganizationScopedViewMixin):
        materialized with the tenant context, then the transaction commits.
     4. A raised exception leaves the block (rollback) before ``handle_exception()`` builds the
        response; a returned status >= 400 is marked for rollback. Error responses are rendered
-       after the block, without tenant context.
+       after the block, without tenant context, with every database query refused
+       (:class:`ErrorResponseQueryRefused`): lazy data in an error body becomes a generic 500
+       instead of being evaluated outside the transaction.
     5. A failure at commit is handled like any other exception: the rendered success body is
        discarded.
     6. Streaming responses are refused (:class:`StreamingResponseRefused`).
@@ -191,8 +211,24 @@ class TenantTransactionViewMixin(OrganizationScopedViewMixin):
             finalized = False
         if not finalized:
             response = view.finalize_response(drf_request, response, *args, **kwargs)
+            try:
+                self._render_without_database(response)
+            except ErrorResponseQueryRefused as exc:
+                response = view.handle_exception(exc)
+                response = view.finalize_response(drf_request, response, *args, **kwargs)
+                self._render_without_database(response)
         view.response = response
         return cast(HttpResponseBase, response)
+
+    @staticmethod
+    def _render_without_database(response: Any) -> None:
+        """Render an error response after the block, refusing any database access."""
+        if not callable(getattr(response, "render", None)) or response.is_rendered:
+            return
+        with ExitStack() as stack:
+            for alias_connection in connections.all():
+                stack.enter_context(alias_connection.execute_wrapper(_refuse_query))
+            response.render()
 
     def _tenant_handler(self, request: Request) -> Any:
         view: Any = self
