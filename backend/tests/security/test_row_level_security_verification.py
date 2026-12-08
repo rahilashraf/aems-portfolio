@@ -120,8 +120,55 @@ def test_compliant_when_read_as_the_runtime_role(runtime_dsn: str) -> None:
         role = row[0]
         snapshot = collect_catalog_from(cursor, role)
     assert snapshot.runtime_role is not None
-    assert evaluate(snapshot) == []
+    assert evaluate(snapshot, require_runtime_connection=True) == []
+    assert snapshot.session_user == snapshot.current_user == role
     assert {PARENT, CHILD} <= snapshot.relations.keys()
+
+
+def test_owner_connection_is_distinguished_from_the_runtime_role() -> None:
+    snapshot = collect_catalog()
+    assert snapshot.session_user == snapshot.owner_role
+    assert snapshot.session_user != snapshot.runtime_role_name
+    assert evaluate(snapshot) == []  # rules hold; only the connection is wrong
+    found = evaluate(snapshot, require_runtime_connection=True)
+    assert len(found) == 1
+    assert "not the runtime role" in found[0]
+
+
+# R1A-012: database and schema privileges, objects outside public (injected as the owner)
+def test_runtime_role_create_on_the_database_is_reported() -> None:
+    role = checks.configured_runtime_role()
+    with fault(f'GRANT CREATE ON DATABASE "{connection.settings_dict["NAME"]}" TO "{role}"'):
+        assert reported(f"The runtime role {role} has CREATE on the database")
+    assert problems() == []
+
+
+def test_runtime_role_create_on_another_schema_is_reported() -> None:
+    role = checks.configured_runtime_role()
+    with fault(
+        "CREATE SCHEMA aems_test_other", f'GRANT CREATE ON SCHEMA aems_test_other TO "{role}"'
+    ):
+        assert reported(f"The runtime role {role} has CREATE on schema aems_test_other")
+    assert problems() == []
+
+
+def test_security_definer_function_outside_public_is_reported() -> None:
+    with fault(
+        "CREATE SCHEMA aems_test_other",
+        "CREATE FUNCTION aems_test_other.escalate() RETURNS integer "
+        "LANGUAGE sql SECURITY DEFINER AS 'SELECT 1'",
+    ):
+        assert reported("aems_test_other.escalate(): SECURITY DEFINER function is not in")
+    assert problems() == []
+
+
+def test_view_outside_public_over_public_is_reported() -> None:
+    with fault(
+        "CREATE SCHEMA aems_test_other",
+        f"CREATE VIEW aems_test_other.parents AS SELECT * FROM public.{PARENT}",  # noqa: S608
+    ):
+        assert reported("aems_test_other.parents: view outside public reads from public")
+    assert problems() == []
 
 
 def test_canonical_expressions_match_a_freshly_created_policy() -> None:
@@ -146,11 +193,41 @@ def test_canonical_expressions_match_a_freshly_created_policy() -> None:
     ]
 
 
-def test_command_reports_ok(capsys: pytest.CaptureFixture[str]) -> None:
+@pytest.fixture
+def command_on_runtime_connection(
+    runtime_dsn: str, monkeypatch: pytest.MonkeyPatch
+) -> Iterator[None]:
+    """Make the command read the catalog on a real runtime-role connection (tests run as owner)."""
+    from apps.core.management.commands import verify_row_level_security as command  # noqa: PLC0415
+
+    with psycopg.connect(runtime_dsn) as runtime:
+
+        def collect(_using: str, runtime_role: str | None) -> CatalogSnapshot:
+            with runtime.cursor() as cursor:
+                return collect_catalog_from(cursor, runtime_role)
+
+        monkeypatch.setattr(command, "collect_catalog", collect)
+        yield
+
+
+def test_command_reports_ok(
+    command_on_runtime_connection: None, capsys: pytest.CaptureFixture[str]
+) -> None:
     call_command("verify_row_level_security")
     output = capsys.readouterr().out
     assert output.startswith("OK:")
     assert "2 protected tables" in output
+    assert f"connected as runtime role {checks.configured_runtime_role()}" in output
+
+
+def test_command_refuses_a_connection_that_is_not_the_runtime_role() -> None:
+    """R1A-011: run as the owner (or any other role), the verifier fails closed."""
+    owner = collect_catalog().owner_role
+    with pytest.raises(CommandError) as excinfo:
+        call_command("verify_row_level_security")
+    message = str(excinfo.value)
+    assert f"session_user {owner} / current_user {owner}" in message
+    assert f"not the runtime role {checks.configured_runtime_role()}" in message
 
 
 def test_command_fails_and_lists_every_problem() -> None:
@@ -452,6 +529,141 @@ def test_runtime_role_create_on_public_is_reported(superuser_dsn: str) -> None:
     assert problems() == []
 
 
+# R1A-010: runtime privileges that are not plain attributes
+def test_runtime_role_replication_is_reported(superuser_dsn: str) -> None:
+    role = checks.configured_runtime_role()
+    with psycopg.connect(superuser_dsn, autocommit=True) as admin:
+        admin.execute(f'ALTER ROLE "{role}" REPLICATION')
+        try:
+            assert reported(f"The runtime role {role} has REPLICATION")
+        finally:
+            admin.execute(f'ALTER ROLE "{role}" NOREPLICATION')
+    assert problems() == []
+
+
+def _server_version(admin: Any) -> int:
+    row = admin.execute("SHOW server_version_num").fetchone()
+    return int(row[0])
+
+
+@pytest.mark.parametrize("predefined", checks.PRIVILEGED_PREDEFINED_ROLES)
+def test_runtime_role_privileged_predefined_membership_is_reported(
+    superuser_dsn: str, predefined: str
+) -> None:
+    role = checks.configured_runtime_role()
+    with psycopg.connect(superuser_dsn, autocommit=True) as admin:
+        if (
+            admin.execute("SELECT 1 FROM pg_roles WHERE rolname = %s", [predefined]).fetchone()
+            is None
+        ):
+            pytest.skip(f"{predefined} does not exist in this PostgreSQL version")
+        admin.execute(f'GRANT "{predefined}" TO "{role}"')
+        try:
+            found = reported(f"is a member of {predefined} (privileged predefined role;")
+            assert found
+            assert "inherits its privileges and can SET ROLE to it" in found[0]
+        finally:
+            admin.execute(f'REVOKE "{predefined}" FROM "{role}"')
+    assert problems() == []
+
+
+@pytest.mark.parametrize(
+    ("options", "access"),
+    [
+        ("INHERIT FALSE, SET TRUE", "; can SET ROLE to it)"),
+        ("INHERIT TRUE, SET FALSE", "; inherits its privileges)"),
+        ("INHERIT FALSE, SET FALSE", "; membership without INHERIT or SET, still refused)"),
+    ],
+)
+def test_runtime_role_membership_modes_are_distinguished(
+    superuser_dsn: str, options: str, access: str
+) -> None:
+    """A membership is refused however it grants access; the report says which access it gives."""
+    role = checks.configured_runtime_role()
+    with psycopg.connect(superuser_dsn, autocommit=True) as admin:
+        if _server_version(admin) < 160000:
+            pytest.skip("GRANT ... WITH INHERIT/SET needs PostgreSQL 16")
+        admin.execute(f'GRANT pg_execute_server_program TO "{role}" WITH {options}')
+        try:
+            found = reported("is a member of pg_execute_server_program")
+            assert len(found) == 1
+            assert access in found[0]
+        finally:
+            admin.execute(f'REVOKE pg_execute_server_program FROM "{role}"')
+    assert problems() == []
+
+
+def test_runtime_role_indirect_membership_of_a_bypassing_role_is_reported(
+    superuser_dsn: str,
+) -> None:
+    """Membership through an intermediate role still counts."""
+    role = checks.configured_runtime_role()
+    with psycopg.connect(superuser_dsn, autocommit=True) as admin:
+        admin.execute("CREATE ROLE aems_test_bypass NOLOGIN BYPASSRLS")
+        admin.execute("CREATE ROLE aems_test_middle NOLOGIN")
+        try:
+            admin.execute("GRANT aems_test_bypass TO aems_test_middle")
+            admin.execute(f'GRANT aems_test_middle TO "{role}"')
+            assert reported("is a member of aems_test_bypass (BYPASSRLS;")
+        finally:
+            admin.execute("DROP ROLE aems_test_middle")
+            admin.execute("DROP ROLE aems_test_bypass")
+    assert problems() == []
+
+
+# R1A-009: the owner role (FORCE binds it only while it cannot bypass row-level security)
+@pytest.mark.parametrize(
+    ("attribute", "reverse"),
+    [
+        ("SUPERUSER", "NOSUPERUSER"),
+        ("BYPASSRLS", "NOBYPASSRLS"),
+        ("CREATEROLE", "NOCREATEROLE"),
+        ("REPLICATION", "NOREPLICATION"),
+    ],
+)
+def test_owner_role_attributes_are_reported(
+    superuser_dsn: str, attribute: str, reverse: str
+) -> None:
+    owner = collect_catalog().owner_role
+    with psycopg.connect(superuser_dsn, autocommit=True) as admin:
+        admin.execute(f'ALTER ROLE "{owner}" {attribute}')
+        try:
+            assert reported(f"The owner role {owner} has {attribute}")
+        finally:
+            admin.execute(f'ALTER ROLE "{owner}" {reverse}')
+    assert problems() == []
+
+
+@pytest.mark.parametrize("granted", ["pg_execute_server_program", "pg_write_all_data", "bypass"])
+def test_owner_role_privileged_memberships_are_reported(superuser_dsn: str, granted: str) -> None:
+    owner = collect_catalog().owner_role
+    with psycopg.connect(superuser_dsn, autocommit=True) as admin:
+        if granted == "bypass":
+            admin.execute("CREATE ROLE aems_test_bypass NOLOGIN BYPASSRLS")
+            granted = "aems_test_bypass"
+        try:
+            admin.execute(f'GRANT "{granted}" TO "{owner}"')
+            assert reported(f"The owner role {owner} is a member of {granted}")
+        finally:
+            admin.execute(f'REVOKE "{granted}" FROM "{owner}"')
+            admin.execute("DROP ROLE IF EXISTS aems_test_bypass")
+    assert problems() == []
+
+
+# R1A-011: the identity of the verified connection
+def test_privileged_session_behind_set_role_is_not_accepted(superuser_dsn: str) -> None:
+    """A superuser session that SET ROLEs to the runtime role is not the runtime connection."""
+    role = checks.configured_runtime_role()
+    with psycopg.connect(superuser_dsn) as admin, admin.cursor() as cursor:
+        cursor.execute(f'SET ROLE "{role}"')
+        snapshot = collect_catalog_from(cursor, role)
+    assert snapshot.current_user == role
+    assert snapshot.session_user != role
+    found = checks.connection_identity_problems(snapshot)
+    assert len(found) == 1
+    assert f"current_user {role}, not the runtime role {role}" in found[0]
+
+
 # ---------------------------------------------------------------------- captured catalog rows
 @pytest.fixture
 def snapshot() -> CatalogSnapshot:
@@ -474,14 +686,80 @@ def _role(snapshot: CatalogSnapshot, **changes: Any) -> CatalogSnapshot:
         ({"bypass_rls": True}, "has BYPASSRLS"),
         ({"create_role": True}, "has CREATEROLE"),
         ({"create_db": True}, "has CREATEDB"),
-        ({"elevated_memberships": ("aems_owner",)}, "is a member of aems_owner"),
-        ({"can_create_in_public": True}, "has CREATE on schema public"),
+        ({"replication": True}, "has REPLICATION"),
+        (
+            {"memberships": (checks.Membership("aems_owner", "owner role", True, True),)},
+            "is a member of aems_owner (owner role; inherits its privileges and can SET ROLE",
+        ),
+        (
+            {"memberships": (checks.Membership("pg_read_server_files", "x", False, True),)},
+            "is a member of pg_read_server_files (x; can SET ROLE to it)",
+        ),
+        ({"creatable_schemas": ("public",)}, "has CREATE on schema public"),
+        ({"creatable_schemas": ("other",)}, "has CREATE on schema other"),
+        ({"can_create_in_database": True}, "has CREATE on the database"),
     ],
 )
 def test_captured_role_attribute_faults(
     snapshot: CatalogSnapshot, changes: dict[str, Any], expected: str
 ) -> None:
     assert any(expected in p for p in evaluate(_role(snapshot, **changes)))
+
+
+@pytest.mark.parametrize(
+    ("changes", "expected"),
+    [
+        ({"superuser": True}, "has SUPERUSER"),
+        ({"bypass_rls": True}, "has BYPASSRLS"),
+        ({"create_role": True}, "has CREATEROLE"),
+        ({"replication": True}, "has REPLICATION"),
+        (
+            {"memberships": (checks.Membership("pg_execute_server_program", "x", True, True),)},
+            "is a member of pg_execute_server_program",
+        ),
+    ],
+)
+def test_captured_owner_role_faults(
+    snapshot: CatalogSnapshot, changes: dict[str, Any], expected: str
+) -> None:
+    assert snapshot.owner_role_info is not None
+    owner = dataclasses.replace(snapshot.owner_role_info, **changes)
+    found = evaluate(dataclasses.replace(snapshot, owner_role_info=owner))
+    assert any(f"The owner role {owner.name} {expected}" in p for p in found)
+
+
+def test_owner_role_create_db_is_allowed(snapshot: CatalogSnapshot) -> None:
+    """The documented owner role has CREATEDB (the test runner creates its database)."""
+    assert snapshot.owner_role_info is not None
+    owner = dataclasses.replace(snapshot.owner_role_info, create_db=True)
+    assert evaluate(dataclasses.replace(snapshot, owner_role_info=owner)) == []
+
+
+def test_missing_owner_role_information_fails_closed(snapshot: CatalogSnapshot) -> None:
+    unreadable = dataclasses.replace(snapshot, owner_role_info=None)
+    assert any("could not be read from pg_roles" in p for p in evaluate(unreadable))
+
+
+@pytest.mark.parametrize(
+    ("session_user", "current_user", "expected"),
+    [
+        ("aems_owner", "aems_owner", "session_user aems_owner / current_user aems_owner"),
+        ("postgres", "aems_app", "session_user postgres / current_user aems_app"),
+        ("aems_app", "aems_owner", "session_user aems_app / current_user aems_owner"),
+        (None, None, "could not be read"),
+    ],
+)
+def test_captured_connection_identity_mismatch(
+    snapshot: CatalogSnapshot, session_user: Any, current_user: Any, expected: str
+) -> None:
+    changed = dataclasses.replace(
+        snapshot, runtime_role_name="aems_app", session_user=session_user, current_user=current_user
+    )
+    assert any(expected in p for p in checks.connection_identity_problems(changed))
+    matching = dataclasses.replace(
+        snapshot, runtime_role_name="aems_app", session_user="aems_app", current_user="aems_app"
+    )
+    assert checks.connection_identity_problems(matching) == []
 
 
 def test_missing_or_unconfigured_runtime_role(snapshot: CatalogSnapshot) -> None:

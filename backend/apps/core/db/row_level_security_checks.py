@@ -23,10 +23,21 @@ Checks:
   CHECK``; ``organization_id uuid NOT NULL`` with a valid index leading with it; composite
   same-organization foreign keys to protected tables; no ``TRUNCATE``, ``TRIGGER`` or
   ``REFERENCES`` for the runtime role; owned by the owner role.
-- **Database-wide**: the runtime role is not a superuser and has no ``BYPASSRLS``, ``CREATEROLE``
-  or ``CREATEDB``; is not a member of the owner role or of any superuser or bypass role; has no
-  ``CREATE`` on ``public``; the reader function is the canonical one; ``SECURITY DEFINER``
-  functions in ``public`` are limited to the reviewed allowlist (empty).
+- **Runtime role**: not a superuser and no ``BYPASSRLS``, ``CREATEROLE``, ``CREATEDB`` or
+  ``REPLICATION``; no membership, inherited or activatable with ``SET ROLE``, in the owner role,
+  in any superuser, bypass or replication role, or in a privileged predefined role
+  (:data:`PRIVILEGED_PREDEFINED_ROLES`); no ``CREATE`` on the database (new schemas) and no
+  ``CREATE`` on any application schema.
+- **Owner role** (it owns the protected tables, and ``FORCE`` binds it only while it cannot bypass
+  row-level security): it exists, is not a superuser, has no ``BYPASSRLS``, ``CREATEROLE`` or
+  ``REPLICATION`` and no membership in a superuser, bypass, replication or privileged predefined
+  role. ``CREATEDB`` is allowed (the test runner creates its database).
+- **Connection identity** (``require_runtime_connection``, used by the command): the connection
+  the checks ran on must be the runtime role itself (``session_user`` and ``current_user``), so
+  the verifier cannot pass while the application connects as a more privileged role.
+- **Database-wide**: the reader function is the canonical one; ``SECURITY DEFINER`` functions in
+  every non-system schema are limited to the reviewed allowlist (empty); no view or materialized
+  view outside ``public`` reads from ``public``.
 
 The owner role is the owner of ``django_migrations`` (the role that runs migrations).
 """
@@ -61,6 +72,24 @@ SCHEMA = "public"
 RELATION_KINDS = ("r", "p", "v", "m", "f")
 FORBIDDEN_RUNTIME_PRIVILEGES = ("TRUNCATE", "TRIGGER", "REFERENCES")
 _TRUE_OPTIONS = frozenset({"true", "on", "yes", "1"})
+# Predefined roles whose privileges override table grants or reach the server (files, programs,
+# logical replication). None of them is needed by the application or its migrations.
+PRIVILEGED_PREDEFINED_ROLES = (
+    "pg_create_subscription",
+    "pg_execute_server_program",
+    "pg_read_all_data",
+    "pg_read_server_files",
+    "pg_write_all_data",
+    "pg_write_server_files",
+)
+# Schemas that are not application schemas (``pg_temp_N``/``pg_toast_temp_N`` match by prefix).
+
+
+# Application schemas, written into each query literally: every schema except the system ones
+# (pg_temp_N and pg_toast_temp_N are per-session temporary schemas).
+_SYSTEM_SCHEMAS_REGEX = (
+    "^(pg_catalog|information_schema|pg_toast|pg_temp_[0-9]+|pg_toast_temp_[0-9]+)$"
+)
 
 
 @dataclass(frozen=True)
@@ -116,14 +145,36 @@ class Index:
 
 
 @dataclass(frozen=True)
+class Membership:
+    """A role another role belongs to (directly or through other roles)."""
+
+    role: str
+    reason: str
+    inherits: bool  # its privileges apply without SET ROLE (pg_has_role USAGE)
+    can_set: bool  # SET ROLE to it is allowed (pg_has_role SET; any membership before PG 16)
+
+    @property
+    def access(self) -> str:
+        if self.inherits and self.can_set:
+            return "inherits its privileges and can SET ROLE to it"
+        if self.inherits:
+            return "inherits its privileges"
+        if self.can_set:
+            return "can SET ROLE to it"
+        return "membership without INHERIT or SET, still refused"
+
+
+@dataclass(frozen=True)
 class RoleInfo:
     name: str
     superuser: bool
     bypass_rls: bool
     create_role: bool
     create_db: bool
-    elevated_memberships: tuple[str, ...] = ()
-    can_create_in_public: bool = False
+    memberships: tuple[Membership, ...] = ()
+    creatable_schemas: tuple[str, ...] = ()
+    replication: bool = False
+    can_create_in_database: bool = False
 
 
 @dataclass(frozen=True)
@@ -154,8 +205,14 @@ class CatalogSnapshot:
     runtime_role_name: str | None = None
     runtime_role: RoleInfo | None = None
     owner_role: str | None = None
+    owner_role_info: RoleInfo | None = None
+    # the identity of the connection the catalog was read on
+    session_user: str | None = None
+    current_user: str | None = None
     reader_functions: list[FunctionInfo] = field(default_factory=list)
     security_definer_functions: list[str] = field(default_factory=list)
+    # views/materialized views outside ``public`` that read from ``public``
+    foreign_schema_views: list[str] = field(default_factory=list)
 
 
 # ---------------------------------------------------------------------- collection
@@ -189,6 +246,10 @@ def collect_catalog_from(cursor: Any, runtime_role: str | None = None) -> Catalo
     )
     row = cursor.fetchone()
     snapshot.owner_role = row[0] if row else None
+    cursor.execute("SELECT session_user, current_user")
+    snapshot.session_user, snapshot.current_user = cursor.fetchone()
+    if snapshot.owner_role is not None:
+        snapshot.owner_role_info = _collect_role(cursor, snapshot.owner_role, owner=None)
     if role is not None:
         _collect_runtime_role(cursor, snapshot, role)
     return snapshot
@@ -276,6 +337,19 @@ def _collect_views(cursor: Any, snapshot: CatalogSnapshot) -> None:
     )
     for view, referenced in cursor.fetchall():
         snapshot.view_dependencies.setdefault(view, set()).add(referenced)
+    cursor.execute(
+        "SELECT DISTINCT format('%%I.%%I', vn.nspname, v.relname) FROM pg_class v "
+        "JOIN pg_namespace vn ON vn.oid = v.relnamespace "
+        "JOIN pg_rewrite r ON r.ev_class = v.oid "
+        "JOIN pg_depend d ON d.classid = 'pg_rewrite'::regclass AND d.objid = r.oid "
+        "  AND d.refclassid = 'pg_class'::regclass "
+        "JOIN pg_class ref ON ref.oid = d.refobjid "
+        "JOIN pg_namespace rn ON rn.oid = ref.relnamespace "
+        "WHERE vn.nspname <> %s AND vn.nspname !~ %s "
+        "AND v.relkind IN ('v', 'm') AND rn.nspname = %s ORDER BY 1",
+        [SCHEMA, _SYSTEM_SCHEMAS_REGEX, SCHEMA],
+    )
+    snapshot.foreign_schema_views = [row[0] for row in cursor.fetchall()]
 
 
 def _collect_functions(cursor: Any, snapshot: CatalogSnapshot) -> None:
@@ -305,34 +379,86 @@ def _collect_functions(cursor: Any, snapshot: CatalogSnapshot) -> None:
         )
     cursor.execute(
         "SELECT p.oid::regprocedure::text FROM pg_proc p "
-        "JOIN pg_namespace n ON n.oid = p.pronamespace WHERE n.nspname = %s AND p.prosecdef",
-        [SCHEMA],
+        "JOIN pg_namespace n ON n.oid = p.pronamespace "
+        "WHERE n.nspname !~ %s AND p.prosecdef ORDER BY 1",
+        [_SYSTEM_SCHEMAS_REGEX],
     )
     snapshot.security_definer_functions = [row[0] for row in cursor.fetchall()]
 
 
-def _collect_runtime_role(cursor: Any, snapshot: CatalogSnapshot, role: str) -> None:
+def _collect_role(cursor: Any, role: str, owner: str | None) -> RoleInfo | None:
+    """Attributes, privileged memberships and creation rights of ``role`` (None if missing).
+
+    ``owner``: the owner role, counted as a privileged membership (for the runtime role).
+    """
     cursor.execute(
-        "SELECT rolsuper, rolbypassrls, rolcreaterole, rolcreatedb FROM pg_roles "
-        "WHERE rolname = %s",
+        "SELECT rolsuper, rolbypassrls, rolcreaterole, rolcreatedb, rolreplication "
+        "FROM pg_roles WHERE rolname = %s",
         [role],
     )
     row = cursor.fetchone()
     if row is None:
-        return
+        return None
+    superuser, bypass_rls, create_role, create_db, replication = row
+    predefined = list(PRIVILEGED_PREDEFINED_ROLES)
+    # pg_has_role(..., 'SET') exists from PostgreSQL 16; before, every member can SET ROLE.
     cursor.execute(
-        "SELECT r.rolname FROM pg_roles r WHERE r.rolname <> %s "
-        "AND pg_has_role(%s, r.oid, 'MEMBER') "
-        "AND (r.rolsuper OR r.rolbypassrls OR r.rolname = %s) ORDER BY r.rolname",
-        [role, role, snapshot.owner_role or ""],
+        "SELECT m.rolname, m.rolsuper, m.rolbypassrls, m.rolreplication, "
+        "m.rolname = ANY(%s), pg_has_role(%s, m.oid, 'USAGE'), "
+        "CASE WHEN current_setting('server_version_num')::int >= 160000 "
+        "THEN pg_has_role(%s, m.oid, 'SET') ELSE true END "
+        "FROM pg_roles m WHERE m.rolname <> %s AND pg_has_role(%s, m.oid, 'MEMBER') "
+        "AND (m.rolsuper OR m.rolbypassrls OR m.rolreplication OR m.rolname = ANY(%s) "
+        "     OR m.rolname = %s) ORDER BY m.rolname",
+        [predefined, role, role, role, role, predefined, owner or ""],
     )
-    memberships = tuple(r[0] for r in cursor.fetchall())
-    cursor.execute("SELECT has_schema_privilege(%s, %s, 'CREATE')", [role, SCHEMA])
-    can_create = bool(cursor.fetchone()[0])
-    superuser, bypass_rls, create_role, create_db = row
-    snapshot.runtime_role = RoleInfo(
-        role, superuser, bypass_rls, create_role, create_db, memberships, can_create
+    memberships = []
+    for (
+        name,
+        m_super,
+        m_bypass,
+        m_replication,
+        m_predefined,
+        inherits,
+        can_set,
+    ) in cursor.fetchall():
+        reasons = [
+            label
+            for flag, label in (
+                (name == owner, "owner role"),
+                (m_super, "superuser"),
+                (m_bypass, "BYPASSRLS"),
+                (m_replication, "REPLICATION"),
+                (m_predefined, "privileged predefined role"),
+            )
+            if flag
+        ]
+        memberships.append(Membership(name, ", ".join(reasons), bool(inherits), bool(can_set)))
+    cursor.execute(
+        "SELECT nspname FROM pg_namespace "
+        "WHERE nspname !~ %s AND has_schema_privilege(%s, oid, 'CREATE') ORDER BY 1",
+        [_SYSTEM_SCHEMAS_REGEX, role],
     )
+    schemas = tuple(r[0] for r in cursor.fetchall())
+    cursor.execute("SELECT has_database_privilege(%s, current_database(), 'CREATE')", [role])
+    db_create = cursor.fetchone()[0]
+    return RoleInfo(
+        role,
+        superuser,
+        bypass_rls,
+        create_role,
+        create_db,
+        tuple(memberships),
+        schemas,
+        replication,
+        bool(db_create),
+    )
+
+
+def _collect_runtime_role(cursor: Any, snapshot: CatalogSnapshot, role: str) -> None:
+    snapshot.runtime_role = _collect_role(cursor, role, owner=snapshot.owner_role)
+    if snapshot.runtime_role is None:
+        return
     cursor.execute(
         "SELECT c.relname, p.privilege FROM pg_class c "
         "JOIN pg_namespace n ON n.oid = c.relnamespace "
@@ -351,8 +477,13 @@ def evaluate(
     relations: Mapping[str, Classification] | None = None,
     *,
     check_models: bool = True,
+    require_runtime_connection: bool = False,
 ) -> list[str]:
-    """Every problem of ``snapshot`` against the inventory (empty list means compliant)."""
+    """Every problem of ``snapshot`` against the inventory (empty list means compliant).
+
+    ``require_runtime_connection``: the snapshot must have been read on a connection that *is*
+    the runtime role (the command sets it; tests read the catalog as the owner).
+    """
     inventory = registered_relations() if relations is None else dict(relations)
     protected = {n for n, c in inventory.items() if c.table_class is TableClass.PROTECTED}
     problems: list[str] = []
@@ -361,6 +492,8 @@ def evaluate(
         problems += _protected_table_problems(snapshot, table, protected)
     problems += _view_problems(snapshot, protected)
     problems += _database_problems(snapshot)
+    if require_runtime_connection:
+        problems += connection_identity_problems(snapshot)
     if check_models:
         problems += model_declaration_problems(protected)
     return problems
@@ -525,29 +658,67 @@ def _database_problems(snapshot: CatalogSnapshot) -> list[str]:
     elif role is None:
         problems.append(f"The runtime role {snapshot.runtime_role_name} does not exist.")
     else:
-        for flag, label in (
-            (role.superuser, "SUPERUSER"),
-            (role.bypass_rls, "BYPASSRLS"),
-            (role.create_role, "CREATEROLE"),
-            (role.create_db, "CREATEDB"),
-        ):
-            if flag:
-                problems.append(f"The runtime role {role.name} has {label}.")
-        for member_of in role.elevated_memberships:
+        problems += _role_problems("runtime", role, forbid_create_db=True)
+        for schema in role.creatable_schemas:
+            problems.append(f"The runtime role {role.name} has CREATE on schema {schema}.")
+        if role.can_create_in_database:
             problems.append(
-                f"The runtime role {role.name} is a member of {member_of} (owner, superuser or "
-                "BYPASSRLS role), so it could SET ROLE around row-level security."
+                f"The runtime role {role.name} has CREATE on the database (it can create schemas)."
             )
-        if role.can_create_in_public:
-            problems.append(f"The runtime role {role.name} has CREATE on schema {SCHEMA}.")
         if snapshot.owner_role == role.name:
             problems.append(f"The runtime role {role.name} owns the schema objects.")
     if snapshot.owner_role is None:
         problems.append("The owner role could not be determined (django_migrations is missing).")
+    elif snapshot.owner_role_info is None:
+        problems.append(f"The owner role {snapshot.owner_role} could not be read from pg_roles.")
+    else:
+        problems += _role_problems("owner", snapshot.owner_role_info, forbid_create_db=False)
     problems += _reader_function_problems(snapshot)
     for signature in sorted(set(snapshot.security_definer_functions) - SECURITY_DEFINER_ALLOWLIST):
         problems.append(f"{signature}: SECURITY DEFINER function is not in the reviewed allowlist.")
+    for view in snapshot.foreign_schema_views:
+        problems.append(
+            f"{view}: view outside {SCHEMA} reads from {SCHEMA}; it escapes the table inventory "
+            "and its checks."
+        )
     return problems
+
+
+def _role_problems(kind: str, role: RoleInfo, *, forbid_create_db: bool) -> list[str]:
+    """Attribute and membership problems of the runtime or the owner role."""
+    problems: list[str] = []
+    for flag, label in (
+        (role.superuser, "SUPERUSER"),
+        (role.bypass_rls, "BYPASSRLS"),
+        (role.create_role, "CREATEROLE"),
+        (role.create_db and forbid_create_db, "CREATEDB"),
+        (role.replication, "REPLICATION"),
+    ):
+        if flag:
+            problems.append(f"The {kind} role {role.name} has {label}.")
+    for membership in role.memberships:
+        problems.append(
+            f"The {kind} role {role.name} is a member of {membership.role} ({membership.reason}; "
+            f"{membership.access}), so it could act around row-level security."
+        )
+    return problems
+
+
+def connection_identity_problems(snapshot: CatalogSnapshot) -> list[str]:
+    """The catalog must have been read on a connection that is the runtime role itself."""
+    expected = snapshot.runtime_role_name
+    if expected is None:
+        return []  # reported as an unconfigured runtime role
+    if snapshot.session_user is None or snapshot.current_user is None:
+        return ["The identity of the verified connection could not be read."]
+    if snapshot.session_user == expected and snapshot.current_user == expected:
+        return []
+    return [
+        f"The verified connection is session_user {snapshot.session_user} / current_user "
+        f"{snapshot.current_user}, not the runtime role {expected}: run the verifier with the "
+        "application's runtime DATABASE_URL, so a more privileged application connection cannot "
+        "pass unnoticed."
+    ]
 
 
 def _reader_function_problems(snapshot: CatalogSnapshot) -> list[str]:
@@ -628,6 +799,7 @@ __all__ = [
     "collect_catalog",
     "collect_catalog_from",
     "configured_runtime_role",
+    "connection_identity_problems",
     "evaluate",
     "model_declaration_problems",
     "row_level_security_problems",
