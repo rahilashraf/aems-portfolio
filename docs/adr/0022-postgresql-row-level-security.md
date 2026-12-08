@@ -341,6 +341,14 @@ Step by step, against the required points:
    - A failure **at commit** (deferred constraint, serialization failure) raises from
      `__exit__`. It is handled like any other exception, outside the block. The success body that
      was rendered is discarded, so the client never receives a success for an uncommitted change.
+   - A success over a transaction that will not commit is refused (R1A-007). If a handler catches
+     a database error inside the block (Django marks the transaction for rollback, or PostgreSQL
+     has aborted it) or calls `transaction.set_rollback(True)`, and still returns 2xx or 3xx,
+     leaving the block would roll back silently. After rendering and **before** leaving the block,
+     the mixin checks `transaction.get_rollback()` and the server transaction status and raises
+     `TenantTransactionRolledBack` inside the block. The transaction rolls back and the client
+     receives the generic 500 Problem Details response. The rollback flag is never cleared to
+     force a commit.
 8. **Nested `atomic()` and savepoints.** Inner `atomic()` blocks are savepoints and inherit the
    context set at the outermost level.
    - A rolled-back savepoint reverts only its own writes; the context was set before it and stays.
@@ -355,6 +363,17 @@ Step by step, against the required points:
    - `transaction.on_commit()` callbacks run **after** commit, so **without** tenant context. They
      must not query protected tables; anything that needs product data opens its own
      `tenant_transaction()` (for example, an R4 worker wake-up passes only an identifier).
+   - **Callback contract (R1A-008).** Protected handlers register callbacks with
+     `transaction.on_commit(func, robust=True)`. A robust callback that raises is logged with its
+     traceback (`django.db.backends.base`), the remaining callbacks still run, and the committed
+     response stands; a non-robust one would turn a committed change into a 500 and invite a retry
+     of an operation that already happened. The mixin refuses non-robust callbacks before COMMIT
+     (`CommitCallbackRefused`: rollback and 500), so the rule is enforced, not only documented.
+     `robust=True` does not retry and does not guarantee the side effect: a callback reports
+     nothing to the client, and work that must not be lost (notifications, external calls,
+     anything security-critical) belongs in a transactional outbox written inside the transaction
+     or an equivalent reviewed design, not in a callback. R1a adds no outbox; the existing ones
+     (password reset, invitations) are unchanged.
 9. **Persistent connections and transaction pooling.**
    - The context is transaction-local. When the block exits, by commit or rollback, the setting
      is gone and the connection is back in autocommit, so `CONN_MAX_AGE` reuse cannot carry it.
@@ -380,7 +399,7 @@ Step by step, against the required points:
 
 | Outcome | Where it is produced | Transaction |
 |---|---|---|
-| 2xx and 3xx returned by the handler | Inside the block | **Committed** after rendering |
+| 2xx and 3xx returned by the handler | Inside the block | **Committed** after rendering, unless the transaction is marked for rollback or a non-robust `on_commit()` callback is registered: then **rolled back** with a 500 (point 7, point 8) |
 | 401, 403 (role permission), 404 (membership), 429, 400 (tenant body fields) | `initial()`, before the block | **None opened**; Phase 1 behaviour, including the committed `tenant.access_denied` audit |
 | 400 (validation), 403 (object permission), 404 (object), 409, other 4xx raised **or returned** by the handler | Inside the block | **Rolled back** |
 | 5xx, unexpected exceptions, commit failures | Inside the block or at commit | **Rolled back** |
@@ -972,3 +991,81 @@ decision; R1A-003 is a factual correction of §11.4.
     to *RLS only* and the baseline. Product tables in R2 should index their ordered list queries
     with keys leading with `organization_id`; that is a per-query design decision for R2 and is
     not part of R1a.
+
+### Review corrections (R1a, 2026-12-08)
+
+Findings R1A-007 to R1A-012 of the second security review. None changes an accepted decision:
+R1A-007 and R1A-008 enforce §5.1 points 7 and 8 (text added there), and the others extend the
+§11.2 role checks.
+
+- **R1A-007, false success after rollback.** Reproduced: a handler that wrote a row, caught the
+  `IntegrityError` of a second insert and returned 201 sent `201 {"ok": true}` with nothing
+  stored. Fixed as described in §5.1 point 7. Tests (real PostgreSQL, through the request stack):
+  swallowed `IntegrityError`, swallowed raw-cursor error (only the server transaction status shows
+  it) and `set_rollback(True)` followed by 200 each give a 500 Problem Details response and roll
+  back the earlier valid write; the rollback flag is never cleared; a later request on the same
+  persistent connection is isolated; no tenant context remains. Returned 400/404/409/500 keep their
+  status and roll back, deferred-constraint failures at commit give a 500, and successes commit
+  (existing tests, unchanged). Removing the check makes these tests fail.
+- **R1A-008, `on_commit()` false failure.** Reproduced: a callback that raised after COMMIT gave
+  a 500 although the row was committed (`test_isolated_reproduction_...` keeps this as a test).
+  The only callback registered in the code base, `security_events.emit_after_commit()`, now uses
+  `robust=True`; `emit()` already caught sink errors, so its behaviour is unchanged. Contract and
+  enforcement are in §5.1 point 8. A test pins the Django 5.2 commit-hook tuple
+  `(savepoint ids, callable, robust)` that the refusal reads.
+- **R1A-009, owner role.** The owner role (owner of `django_migrations`, which must also own the
+  protected tables and the reader function, as already checked) must exist and have no
+  `SUPERUSER`, `BYPASSRLS`, `CREATEROLE` or `REPLICATION`, and no membership in a superuser,
+  bypass, replication or privileged predefined role; missing information fails closed. FORCE binds
+  the owner only while this holds. `CREATEDB` stays allowed: the documented role setup grants it so
+  the test runner can create its database. Fault tests assign each attribute and membership with
+  the bootstrap superuser and restore the role in `finally`. Production role grants and ownership
+  are unchanged.
+- **R1A-010, runtime-role privileges.** Added: `REPLICATION`, and membership in any role with
+  `REPLICATION` or in `pg_read_server_files`, `pg_write_server_files`,
+  `pg_execute_server_program`, `pg_read_all_data`, `pg_write_all_data` or
+  `pg_create_subscription`, next to the existing owner, superuser and `BYPASSRLS` memberships.
+  Role attributes are never inherited, so they are checked on the role itself; memberships are
+  checked transitively (`pg_has_role(..., 'MEMBER')`), and the report says whether the role
+  inherits the privileges (`USAGE`) or can activate them with `SET ROLE` (`SET`, PostgreSQL 16;
+  before 16 every member can). Every such membership is refused, even one with neither INHERIT
+  nor SET. The existing SUPERUSER, BYPASSRLS, CREATEROLE, CREATEDB, TRUNCATE/TRIGGER/REFERENCES
+  and schema-CREATE checks are unchanged.
+- **R1A-011, connection identity.** The command now requires the connection it reads the catalog
+  on to be the runtime role: `session_user` and `current_user` must both equal
+  `DJANGO_DB_RUNTIME_ROLE`. A superuser session that `SET ROLE`s to the runtime role, or the owner's
+  connection, fails. Owner and runtime connections stay separate (`DATABASE_OWNER_URL` for
+  migrations, `DATABASE_URL` for the application); no credentials are hard-coded. CI already runs
+  the command on the runtime connection (tests job and Docker job). Deployment pre-flight: run
+  migrations with the owner URL, then `manage.py verify_row_level_security` with exactly the
+  runtime `DATABASE_URL` the application will use.
+- **R1A-012, schema and database privileges.** Assessed on the documented role setup
+  (`docker/postgres/init/01-create-app-role.sh`, PostgreSQL 16.15):
+  - the only application schema is `public`, owned by the owner role; the runtime role has `USAGE`
+    only and no `CREATE` on the database (database ACL `aems_app=c`);
+  - no `SECURITY DEFINER` function exists in any non-system schema, and no view exists outside
+    `public`; the only extension is `plpgsql`;
+  - no role other than the bootstrap superuser has `SUPERUSER`, `BYPASSRLS` or `REPLICATION`, and
+    neither application role belongs to a privileged predefined role;
+  - `search_path`: the reader function pins `search_path=pg_catalog`, and policies reference it by
+    OID, so objects on another schema cannot replace it; the runtime role cannot create schemas or
+    objects to shadow anything.
+  No exploitable path was found. The checks are extended so the assumptions are enforced: `CREATE`
+  on the database and on every non-system schema, `SECURITY DEFINER` functions in every
+  non-system schema, and views outside `public` that read from `public`. `TEMPORARY` is not
+  checked: databases grant it to `PUBLIC` by default (Django's test database keeps it), and
+  temporary tables are visible only to the session that creates them and are not exempt from
+  row-level security. No database privilege was changed.
+- **Deferred findings (no R1a invariant is violated; each fails closed or cannot occur yet):**
+  - *Inventory freeze.* The Phase 1 allowlist is a frozen set and settings extensions cannot add
+    to it; tables with another tenant column name (for example `org_id`) are not recognised as
+    tenant tables. Risk: a future table could bypass classification by naming. Mitigation today:
+    review, and the model flag check. Proposed for R2: pin the allowlist by hash and recognise
+    foreign keys to `organizations_organization` regardless of column name.
+  - *Migration context nesting.* A nested `migration_tenant_context()` clears the setting to `''`
+    on exit; the outer block then sees no tenant (fails closed, no cross-tenant access).
+  - *Request-finished open-transaction detection* runs in debug and test builds only; production
+    relies on the transaction-local setting, which cannot outlive the transaction.
+  - *Protected-table cascades.* `ON DELETE CASCADE` between protected tables runs as the table
+    owner without row-level security on the cascaded rows; composite same-organization keys keep
+    them in one organization. Only relevant once R2 adds product tables.

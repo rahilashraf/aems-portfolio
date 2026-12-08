@@ -332,7 +332,10 @@ R1a provides the infrastructure only; no product table exists yet.
   responses before commit, rolls back every error status, and refuses streaming responses.
   Error bodies must be materialized in the handler: they are rendered after the rollback, and
   any database query there is refused (`ErrorResponseQueryRefused`, a 500).
-  Record security events after the block; `on_commit()` callbacks run without tenant context.
+  A success over a transaction marked for rollback (a caught database error,
+  `set_rollback(True)`) becomes a 500. Record security events after the block. Register
+  `on_commit()` callbacks with `robust=True` (others are refused); they run without tenant
+  context, and their failures are logged, not reported to the client.
 - **A new protected table** (one migration, `atomic = True`):
   1. the model inherits `TenantScopedModel` and sets `row_level_security = True`;
   2. references to other protected models use `db_constraint=False` plus a composite
@@ -347,10 +350,12 @@ R1a provides the infrastructure only; no product table exists yet.
   The fixture models `ProtectedParent` and `ProtectedChild` in `backend/tests/fixtures_app` follow
   this template.
 - **Verification.** `make verify-row-level-security` (`manage.py verify_row_level_security`, run
-  with the runtime `DATABASE_URL` after every `migrate`) checks the catalog: every relation is
-  classified, each protected table has RLS enabled and forced with exactly the canonical policy,
-  the tenant index, composite foreign keys, owner and runtime privileges, the runtime role's
-  attributes and memberships, the reader function and `SECURITY DEFINER` functions. Every new table
+  with the runtime `DATABASE_URL` after every `migrate`; it fails on any other connection
+  identity) checks the catalog: every relation is classified, each protected table has RLS
+  enabled and forced with exactly the canonical policy, the tenant index, composite foreign keys,
+  owner and runtime privileges, the attributes and memberships of the runtime and owner roles,
+  database and schema `CREATE`, the reader function, views outside `public` and `SECURITY
+  DEFINER` functions. Every new table
   must be classified in the inventory, or the command and the test suite fail.
 - **Tests.** `backend/tests/security/test_row_level_security*.py` and
   `test_tenant_transaction_boundary.py`. They require `AEMS_RUNTIME_DATABASE_URL` (set by

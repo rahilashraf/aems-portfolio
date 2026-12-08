@@ -130,13 +130,29 @@ enforced in the backend and, where possible, again in the database.
 - **Request boundary.** Protected views run their handler in one transaction, render successful
   responses before commit, roll back every error status and refuse streaming responses. Error
   responses are rendered after the rollback with every database query refused, so lazy data in
-  an error body becomes a generic 500 instead of a query outside the transaction.
+  an error body becomes a generic 500 instead of a query outside the transaction. A success
+  returned over a transaction that will not commit (a caught database error, `set_rollback(True)`)
+  is replaced by a generic 500, never sent.
+- **`on_commit()` contract.** Protected handlers register callbacks with
+  `transaction.on_commit(func, robust=True)`; non-robust callbacks are refused before commit (500,
+  rolled back). A failing robust callback is logged with its traceback and the committed response
+  stands, so a committed change is never reported as failed. `robust=True` neither retries nor
+  guarantees the side effect: work that must not be lost (notifications, external calls,
+  security-critical actions) belongs in a transactional outbox, not in a callback. Callbacks run
+  without tenant context and must not query protected tables.
 - **Verification.** `python manage.py verify_row_level_security` (CI, and as a deployment
-  pre-flight after `migrate`, with the runtime `DATABASE_URL`) fails on any unclassified table,
+  pre-flight after `migrate`) must run with exactly the runtime `DATABASE_URL` the application
+  uses: it fails unless `session_user` and `current_user` are the runtime role, so it cannot pass
+  while the application connects as the owner or a superuser. It fails on any unclassified table,
   missing or altered policy, missing FORCE, unsafe runtime privilege (`TRUNCATE` is not subject
-  to RLS), runtime role with `SUPERUSER`/`BYPASSRLS`/`CREATEROLE`/`CREATEDB` or membership of the
-  owner or a bypassing role, `CREATE` on `public`, a changed reader function, an unsafe view, or
-  an unreviewed `SECURITY DEFINER` function.
+  to RLS), runtime role with `SUPERUSER`/`BYPASSRLS`/`CREATEROLE`/`CREATEDB`/`REPLICATION`,
+  membership (inherited or activatable with `SET ROLE`) of the owner, a superuser, bypass or
+  replication role or a privileged predefined role (`pg_read_server_files`,
+  `pg_write_server_files`, `pg_execute_server_program`, `pg_read_all_data`, `pg_write_all_data`,
+  `pg_create_subscription`), `CREATE` on the database or any application schema, an owner role
+  that is missing or has `SUPERUSER`/`BYPASSRLS`/`CREATEROLE`/`REPLICATION` or such a membership,
+  a changed reader function, an unsafe view or a view outside `public` over it, or an unreviewed
+  `SECURITY DEFINER` function in any application schema.
 
 ### RBAC and Owner protection
 
@@ -170,7 +186,8 @@ enforced in the backend and, where possible, again in the database.
 
 Run `migrate` as the owner with `DJANGO_DB_RUNTIME_ROLE` set (grants are re-applied after every
 migration). Verify with `python manage.py verify_runtime_privileges` and
-`python manage.py verify_row_level_security` using the runtime role's `DATABASE_URL`. Database superusers and the owner role remain able to bypass application-level
+`python manage.py verify_row_level_security` using the runtime role's `DATABASE_URL` (the second
+refuses any other connection identity). Database superusers and the owner role remain able to bypass application-level
 controls; protect those credentials accordingly.
 
 ## Production configuration requirements
@@ -371,7 +388,7 @@ These are deliberate Phase 1 scope limits or residual risks, not open defects:
 | Limitation | Notes |
 |---|---|
 | No row-level security on Phase 1 tables | ADR-0022 (Option B) protects product tables only. Memberships, roles, invitations and the audit log keep application-level isolation plus composite foreign keys. Option C (retrofitting them) remains a re-evaluation trigger. |
-| Row-level security limits | The owner role (migrations) can still alter or drop policies and disable FORCE; `verify_row_level_security` detects it but cannot prevent it. RLS does not cover foreign-key checks (composite keys do) or `TRUNCATE` (the runtime role must not hold it). Security events and `on_commit()` callbacks of protected operations run outside the tenant context. |
+| Row-level security limits | The owner role (migrations) can still alter or drop policies and disable FORCE; `verify_row_level_security` detects it but cannot prevent it. RLS does not cover foreign-key checks (composite keys do) or `TRUNCATE` (the runtime role must not hold it). Security events and `on_commit()` callbacks of protected operations run outside the tenant context; callbacks are best-effort (`robust=True`: logged, not retried), so durable side effects need an outbox. |
 | Tenant reassignment of unreferenced rows | Application-level only; raw SQL by a privileged database role could move a row that nothing references. |
 | Database superuser and owner role | Can bypass triggers and privileges. The audit log is tamper-resistant against the application, not against database administrators; hash chaining and external archival are deferred. |
 | No MFA, SSO or account lockout notifications | Out of scope for Phase 1. |
