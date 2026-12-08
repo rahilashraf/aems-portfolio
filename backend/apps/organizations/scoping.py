@@ -25,10 +25,11 @@ from typing import Any, cast
 
 import structlog
 from django.core.exceptions import ImproperlyConfigured, ValidationError
-from django.db import connections, transaction
+from django.db import connection, connections, transaction
 from django.db.models import QuerySet
 from django.http import HttpRequest
 from django.http.response import HttpResponseBase
+from psycopg import pq
 from rest_framework import exceptions, serializers
 from rest_framework.request import Request
 
@@ -130,6 +131,65 @@ class ErrorResponseQueryRefused(RuntimeError):  # noqa: N818 - parallel to Strea
     """
 
 
+class TenantTransactionRolledBack(RuntimeError):  # noqa: N818 - parallel to StreamingResponseRefused
+    """A protected handler returned a success while its transaction was marked for rollback.
+
+    This happens when a handler catches a database error (``IntegrityError``) inside the tenant
+    transaction, or calls ``transaction.set_rollback(True)``, and still returns 2xx or 3xx. Leaving
+    the block would roll back silently, so the client would receive a success for an uncommitted
+    change (ADR-0022 §5.1 point 7). It is raised inside the block: the transaction rolls back and
+    the client gets the generic 500.
+    """
+
+
+class CommitCallbackRefused(RuntimeError):  # noqa: N818 - parallel to StreamingResponseRefused
+    """A protected handler registered an ``on_commit()`` callback without ``robust=True``.
+
+    A non-robust callback that raises after COMMIT turns a committed change into a 500, inviting
+    a retry of an operation that already happened. Protected handlers must register
+    ``transaction.on_commit(func, robust=True)``: a failing callback is then logged and the
+    committed response stands (ADR-0022 §5.1 point 8). Work that must not be lost belongs in a
+    transactional outbox, not in a callback. The refusal is raised inside the block, before
+    COMMIT, so nothing is committed.
+    """
+
+
+def _commit_callback_entries() -> list[Any]:
+    return list(getattr(connection, "run_on_commit", None) or [])
+
+
+def _is_robust(entry: Any) -> bool:
+    # Django >= 4.2 stores (savepoint ids, callable, robust); anything else is treated as fragile.
+    return isinstance(entry, tuple) and len(entry) == 3 and entry[2] is True  # noqa: PLR2004
+
+
+def _callback_name(entry: Any) -> str:
+    func = entry[1] if isinstance(entry, tuple) and len(entry) > 1 else entry
+    return getattr(func, "__qualname__", type(func).__name__)
+
+
+def _transaction_failed_in_server() -> bool:
+    # A database error caught around a raw cursor does not set Django's rollback flag, but
+    # PostgreSQL has aborted the transaction and would turn COMMIT into a silent ROLLBACK.
+    raw = getattr(connection, "connection", None)
+    info = getattr(raw, "info", None)
+    return info is not None and info.transaction_status == pq.TransactionStatus.INERROR
+
+
+def _ensure_commit_is_safe() -> None:
+    """Raise, inside the tenant transaction, if committing would mislead the client."""
+    if transaction.get_rollback() or _transaction_failed_in_server():
+        raise TenantTransactionRolledBack(
+            "The protected transaction is marked for rollback but the handler returned a success."
+        )
+    fragile = sorted(_callback_name(e) for e in _commit_callback_entries() if not _is_robust(e))
+    if fragile:
+        raise CommitCallbackRefused(
+            "Protected handlers must register on_commit() callbacks with robust=True: "
+            + ", ".join(fragile)
+        )
+
+
 def _refuse_query(*_args: Any, **_kwargs: Any) -> Any:
     raise ErrorResponseQueryRefused(
         "Error responses of protected views are rendered without tenant context and must not "
@@ -161,13 +221,17 @@ class TenantTransactionViewMixin(OrganizationScopedViewMixin):
        after the block, without tenant context, with every database query refused
        (:class:`ErrorResponseQueryRefused`): lazy data in an error body becomes a generic 500
        instead of being evaluated outside the transaction.
-    5. A failure at commit is handled like any other exception: the rendered success body is
-       discarded.
+    5. Before a success leaves the block, a transaction marked for rollback (a swallowed database
+       error, ``set_rollback(True)``) raises :class:`TenantTransactionRolledBack`, and an
+       ``on_commit()`` callback without ``robust=True`` raises :class:`CommitCallbackRefused`:
+       both roll back and become a generic 500. A failure at commit is handled like any other
+       exception: the rendered success body is discarded.
     6. Streaming responses are refused (:class:`StreamingResponseRefused`).
 
     Constraints for handlers: ``transaction.atomic(durable=True)`` (security events) cannot run
-    inside the block; record security events after it. ``transaction.on_commit()`` callbacks run
-    without tenant context and must not query protected tables.
+    inside the block; record security events after it. ``transaction.on_commit()`` callbacks must
+    be registered with ``robust=True``, run without tenant context and must not query protected
+    tables.
     """
 
     def __init_subclass__(cls, **kwargs: Any) -> None:
@@ -206,6 +270,7 @@ class TenantTransactionViewMixin(OrganizationScopedViewMixin):
                     finalized = True
                     if callable(getattr(response, "render", None)) and not response.is_rendered:
                         response.render()
+                    _ensure_commit_is_safe()
         except Exception as exc:
             response = view.handle_exception(exc)
             finalized = False

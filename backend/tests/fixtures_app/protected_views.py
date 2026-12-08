@@ -5,10 +5,11 @@ transaction boundary, rollback of every error outcome, rendering inside the tran
 refusal, nested ``atomic()`` blocks and ``on_commit`` callbacks.
 """
 
+import contextlib
 import io
 from typing import Any
 
-from django.db import IntegrityError, transaction
+from django.db import DatabaseError, IntegrityError, connection, transaction
 from django.http import FileResponse, StreamingHttpResponse
 from rest_framework import exceptions, serializers, status
 from rest_framework.request import Request
@@ -204,8 +205,50 @@ class ProtectedScenarioView(TenantTransactionViewMixin, AemsGenericAPIView):
                 OBSERVED["on_commit_tenant"] = current_tenant()
                 OBSERVED["on_commit_visible"] = ProtectedParent.objects.filter(title=title).count()
 
-            transaction.on_commit(callback)
+            transaction.on_commit(callback, robust=True)
             return Response(status=status.HTTP_201_CREATED)
+        if scenario == "on-commit-robust-raises":
+            _write(self, title)
+
+            def failing_callback() -> None:
+                OBSERVED["on_commit_ran"] = True
+                raise RuntimeError("simulated post-commit callback failure")
+
+            def later_callback() -> None:
+                OBSERVED["later_callback_ran"] = True
+
+            transaction.on_commit(failing_callback, robust=True)
+            transaction.on_commit(later_callback, robust=True)
+            return Response({"committed": True}, status=status.HTTP_201_CREATED)
+        if scenario == "on-commit-not-robust":
+            _write(self, title)
+
+            def fragile_callback() -> None:  # pragma: no cover - refused before COMMIT
+                OBSERVED["on_commit_ran"] = True
+
+            transaction.on_commit(fragile_callback)
+            return Response({"committed": True}, status=status.HTTP_201_CREATED)
+        if scenario == "swallowed-integrity":
+            # The second insert reuses the first row's primary key; the handler catches the error
+            # and still claims success (R1A-007).
+            first = _write(self, title)
+            with contextlib.suppress(IntegrityError):
+                ProtectedParent.objects.create(
+                    id=first.pk, organization=self.organization, title=f"{title}:duplicate"
+                )
+            return Response({"ok": True}, status=status.HTTP_201_CREATED)
+        if scenario == "swallowed-raw-error":
+            _write(self, title)
+            try:
+                with connection.cursor() as cursor:
+                    cursor.execute("SELECT 1 / 0")
+            except DatabaseError:
+                pass
+            return Response({"ok": True}, status=status.HTTP_201_CREATED)
+        if scenario == "explicit-set-rollback":
+            _write(self, title)
+            transaction.set_rollback(True)
+            return Response({"ok": True}, status=status.HTTP_200_OK)
         if scenario == "streaming":
             _write(self, title)
             return StreamingHttpResponse(iter([b"a", b"b"]))

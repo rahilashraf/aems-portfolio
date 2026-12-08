@@ -78,8 +78,13 @@ def emit(event: SecurityEvent) -> None:
 
 
 def emit_after_commit(event: SecurityEvent) -> None:
-    """Deliver once the surrounding transaction commits (dropped if it rolls back)."""
-    transaction.on_commit(lambda: emit(event))
+    """Deliver once the surrounding transaction commits (dropped if it rolls back).
+
+    ``robust=True``: ``emit()`` never raises, so behaviour is unchanged, and the callback is
+    accepted inside protected tenant transactions, which refuse non-robust callbacks
+    (ADR-0022 §5.1 point 8).
+    """
+    transaction.on_commit(lambda: emit(event), robust=True)
 
 
 def build_event(name: str, outcome: Outcome, **fields: Any) -> SecurityEvent:

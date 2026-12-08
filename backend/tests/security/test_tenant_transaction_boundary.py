@@ -11,7 +11,7 @@ from typing import Any
 
 import pytest
 from django.core.exceptions import ImproperlyConfigured
-from django.db import connection
+from django.db import connection, transaction
 from psycopg.pq import TransactionStatus
 from rest_framework.renderers import JSONRenderer
 from rest_framework.response import Response
@@ -28,6 +28,7 @@ from apps.core.tenant_context import (
     current_tenant,
     tenant_transaction,
 )
+from apps.organizations import scoping
 from apps.organizations.models import Organization
 from apps.organizations.scoping import ErrorResponseQueryRefused, TenantTransactionViewMixin
 from apps.organizations.tenancy import TenantQuerySet
@@ -390,6 +391,126 @@ def test_on_commit_callbacks_run_without_tenant_context(
     assert api(world.alice).post(scenario_url(world.org_a, "on-commit")).status_code == 201
     assert protected_views.OBSERVED == {"on_commit_tenant": None, "on_commit_visible": 0}
     assert stored_titles(world.org_a) == {"scenario:on-commit"}
+
+
+# ---------------------------------------------------------------------- false success (R1A-007)
+@pytest.mark.parametrize(
+    "scenario", ["swallowed-integrity", "swallowed-raw-error", "explicit-set-rollback"]
+)
+def test_a_success_over_a_rolled_back_transaction_becomes_a_500(
+    world: Any, api: Callable[..., Any], scenario: str
+) -> None:
+    """A handler that swallows a database error, or marks the transaction for rollback, and still
+    returns 2xx must not be reported as a success: nothing was committed."""
+    response = api(world.alice).post(scenario_url(world.org_a, scenario))
+    assert response.status_code == 500
+    assert response["Content-Type"] == PROBLEM_CONTENT_TYPE
+    assert b'"ok"' not in response.content
+    assert stored_titles(world.org_a) == set()  # the earlier valid write was rolled back too
+    assert stored_titles(world.org_b) == set()
+    assert_connection_clean()
+
+
+def test_the_connection_stays_isolated_after_a_refused_false_success(
+    world: Any, api: Callable[..., Any]
+) -> None:
+    assert (
+        api(world.alice).post(scenario_url(world.org_a, "swallowed-integrity")).status_code == 500
+    )
+    first = id(connection.connection)
+    assert api(world.bob).post(parents_url(world.org_b), {"title": "beta"}).status_code == 201
+    assert api(world.alice).get(scenario_url(world.org_a, "lazy-unscoped")).json() == {"titles": []}
+    assert api(world.bob).get(scenario_url(world.org_b, "lazy-unscoped")).json() == {
+        "titles": ["beta"]
+    }
+    assert id(connection.connection) == first
+    assert_connection_clean()
+
+
+def test_rollback_flag_is_not_cleared_to_force_a_commit(
+    world: Any, api: Callable[..., Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cleared: list[bool] = []
+    original = transaction.set_rollback
+
+    def spy(rollback: bool, using: Any = None) -> None:
+        cleared.append(rollback)
+        original(rollback, using)
+
+    monkeypatch.setattr(transaction, "set_rollback", spy)
+    api(world.alice).post(scenario_url(world.org_a, "explicit-set-rollback"))
+    assert False not in cleared
+
+
+# ---------------------------------------------------------------------- on_commit (R1A-008)
+def test_a_failing_robust_callback_keeps_the_committed_success(
+    world: Any, api: Callable[..., Any], caplog: pytest.LogCaptureFixture
+) -> None:
+    with caplog.at_level("ERROR", logger="django.db.backends.base"):
+        response = api(world.alice).post(scenario_url(world.org_a, "on-commit-robust-raises"))
+    assert response.status_code == 201
+    assert response.json() == {"committed": True}
+    assert stored_titles(world.org_a) == {"scenario:on-commit-robust-raises"}
+    assert protected_views.OBSERVED == {"on_commit_ran": True, "later_callback_ran": True}
+    failures = [
+        r for r in caplog.records if r.exc_info and "simulated post-commit" in str(r.exc_info[1])
+    ]
+    assert len(failures) == 1  # logged with the traceback, not silently discarded
+    assert_connection_clean()
+
+
+def test_a_non_robust_callback_is_refused_before_commit(
+    world: Any, api: Callable[..., Any]
+) -> None:
+    response = api(world.alice).post(scenario_url(world.org_a, "on-commit-not-robust"))
+    assert response.status_code == 500
+    assert response["Content-Type"] == PROBLEM_CONTENT_TYPE
+    assert b"committed" not in response.content
+    assert stored_titles(world.org_a) == set()
+    assert protected_views.OBSERVED == {}  # discarded with the rollback, never run
+    assert_connection_clean()
+
+
+def test_isolated_reproduction_non_robust_callback_reports_failure_after_commit(
+    world: Any,
+) -> None:
+    """Why the contract exists: outside the boundary, a non-robust callback that raises after
+    COMMIT turns a committed write into an exception for the caller."""
+
+    def failing() -> None:
+        raise RuntimeError("callback failed")
+
+    def write_and_register() -> None:
+        with tenant_transaction(world.org_a.pk):
+            ProtectedParent.objects.create(organization=world.org_a, title="committed")
+            transaction.on_commit(failing)
+
+    with pytest.raises(RuntimeError, match="callback failed"):
+        write_and_register()
+    assert stored_titles(world.org_a) == {"committed"}  # committed despite the exception
+    assert_connection_clean()
+
+
+def test_django_commit_hook_entries_carry_the_robust_flag(world: Any) -> None:
+    """Pins the Django internals the refusal reads: ``(savepoint ids, callable, robust)``."""
+    with transaction.atomic():
+        transaction.on_commit(lambda: None)
+        transaction.on_commit(lambda: None, robust=True)
+        entries = list(connection.run_on_commit)
+        assert [len(e) for e in entries] == [3, 3]
+        assert [scoping._is_robust(e) for e in entries] == [False, True]
+        transaction.set_rollback(True)
+    assert scoping._is_robust(lambda: None) is False
+    assert scoping._is_robust(((), lambda: None, 1)) is False
+
+
+def test_emit_after_commit_registers_a_robust_callback(world: Any) -> None:
+    from apps.core.security_events import SecurityEvent, emit_after_commit  # noqa: PLC0415
+
+    with transaction.atomic():
+        emit_after_commit(SecurityEvent(name="test.event", outcome="success"))
+        assert [scoping._is_robust(e) for e in connection.run_on_commit] == [True]
+        transaction.set_rollback(True)
 
 
 # ---------------------------------------------------------------------- connections
