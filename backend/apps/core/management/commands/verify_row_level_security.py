@@ -14,8 +14,9 @@ reads the catalogs only and fails, listing every problem, if:
 - a view over a protected table lacks ``security_invoker``, or a materialized view covers one;
 - the runtime role is a superuser, has ``BYPASSRLS``, ``CREATEROLE``, ``CREATEDB`` or
   ``REPLICATION``, belongs (inherited or through ``SET ROLE``) to the owner, a superuser, bypass or
-  replication role or a privileged predefined role, or can create schemas, temporary tables or
-  objects in an application schema;
+  replication role or a privileged predefined role, has ``CREATE`` on the database (it could create
+  schemas) or ``CREATE`` on any application schema (``TEMPORARY`` is deliberately not checked; see
+  ADR-0022, R1A-012);
 - the owner role is missing, a superuser, has ``BYPASSRLS``, ``CREATEROLE`` or ``REPLICATION``, or
   belongs to such a role;
 - the reader function ``aems_current_organization_id()`` differs from the canonical definition, an
