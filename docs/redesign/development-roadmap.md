@@ -81,6 +81,9 @@ Backend ─▶ Frontend ─▶ Integration and testing ─▶ Independent review
   option A, B or C. Accepted as [ADR-0022](../adr/0022-postgresql-row-level-security.md) (R1a
   decision checkpoint, 2026-12-04): Option B. R1a implementation requires its own authorization
   and follows its plan and acceptance criteria.
+- **R1a status (2026-12-06):** backend implementation authorized and submitted as a draft pull
+  request; it awaits an independent security review before merge authorization. R1b and R1c
+  have not started. See the implementation notes in ADR-0022.
 - If adopted:
   - a transaction-scoped tenant context: a dispatch-level request boundary for protected views
     (not middleware; ADR-0022 §5.1) and a worker helper;

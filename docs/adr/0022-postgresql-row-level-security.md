@@ -341,6 +341,14 @@ Step by step, against the required points:
    - A failure **at commit** (deferred constraint, serialization failure) raises from
      `__exit__`. It is handled like any other exception, outside the block. The success body that
      was rendered is discarded, so the client never receives a success for an uncommitted change.
+   - A success over a transaction that will not commit is refused (R1A-007). If a handler catches
+     a database error inside the block (Django marks the transaction for rollback, or PostgreSQL
+     has aborted it) or calls `transaction.set_rollback(True)`, and still returns 2xx or 3xx,
+     leaving the block would roll back silently. After rendering and **before** leaving the block,
+     the mixin checks `transaction.get_rollback()` and the server transaction status and raises
+     `TenantTransactionRolledBack` inside the block. The transaction rolls back and the client
+     receives the generic 500 Problem Details response. The rollback flag is never cleared to
+     force a commit.
 8. **Nested `atomic()` and savepoints.** Inner `atomic()` blocks are savepoints and inherit the
    context set at the outermost level.
    - A rolled-back savepoint reverts only its own writes; the context was set before it and stays.
@@ -355,6 +363,17 @@ Step by step, against the required points:
    - `transaction.on_commit()` callbacks run **after** commit, so **without** tenant context. They
      must not query protected tables; anything that needs product data opens its own
      `tenant_transaction()` (for example, an R4 worker wake-up passes only an identifier).
+   - **Callback contract (R1A-008).** Protected handlers register callbacks with
+     `transaction.on_commit(func, robust=True)`. A robust callback that raises is logged with its
+     traceback (`django.db.backends.base`), the remaining callbacks still run, and the committed
+     response stands; a non-robust one would turn a committed change into a 500 and invite a retry
+     of an operation that already happened. The mixin refuses non-robust callbacks before COMMIT
+     (`CommitCallbackRefused`: rollback and 500), so the rule is enforced, not only documented.
+     `robust=True` does not retry and does not guarantee the side effect: a callback reports
+     nothing to the client, and work that must not be lost (notifications, external calls,
+     anything security-critical) belongs in a transactional outbox written inside the transaction
+     or an equivalent reviewed design, not in a callback. R1a adds no outbox; the existing ones
+     (password reset, invitations) are unchanged.
 9. **Persistent connections and transaction pooling.**
    - The context is transaction-local. When the block exits, by commit or rollback, the setting
      is gone and the connection is back in autocommit, so `CONN_MAX_AGE` reuse cannot carry it.
@@ -380,7 +399,7 @@ Step by step, against the required points:
 
 | Outcome | Where it is produced | Transaction |
 |---|---|---|
-| 2xx and 3xx returned by the handler | Inside the block | **Committed** after rendering |
+| 2xx and 3xx returned by the handler | Inside the block | **Committed** after rendering, unless the transaction is marked for rollback or a non-robust `on_commit()` callback is registered: then **rolled back** with a 500 (point 7, point 8) |
 | 401, 403 (role permission), 404 (membership), 429, 400 (tenant body fields) | `initial()`, before the block | **None opened**; Phase 1 behaviour, including the committed `tenant.access_denied` audit |
 | 400 (validation), 403 (object permission), 404 (object), 409, other 4xx raised **or returned** by the handler | Inside the block | **Rolled back** |
 | 5xx, unexpected exceptions, commit failures | Inside the block or at commit | **Rolled back** |
@@ -590,7 +609,7 @@ missing denial.
 | `ALTER TABLE … DISABLE ROW LEVEL SECURITY` | RLS enabled | Cross-tenant rows visible |
 | `ALTER TABLE … NO FORCE ROW LEVEL SECURITY` | RLS forced | Owner sees every row |
 | `DROP POLICY tenant_isolation` | exactly one policy | With RLS on and no policy: everything denied (fails closed, still reported) |
-| Policy recreated `FOR SELECT` only | command coverage | Cross-tenant INSERT, UPDATE, DELETE succeed |
+| Policy recreated `FOR SELECT` only | command coverage | No policy authorizes writes, so PostgreSQL denies them for every tenant, the current one included: INSERT raises, UPDATE and DELETE affect no row (fails closed, still reported)¹ |
 | Policy without `WITH CHECK` (`USING` only) | `WITH CHECK` present | Reported even though PostgreSQL would reuse `USING` (the template must be explicit) |
 | Extra permissive policy `USING (true)` | exactly one policy | Cross-tenant rows visible |
 | Policy scoped `TO` another role | role scope | No policy applies to the runtime role or the owner, so both are denied by default (fails closed, still reported) |
@@ -599,6 +618,12 @@ missing denial.
 | Implicit many-to-many table, or an unregistered table | inventory | — |
 | View over the fixture table without `security_invoker` | views | Rows visible through the view |
 | Reader function replaced (for example returning a constant) | reader function | — |
+
+¹ Corrected on 2026-12-07 (review finding R1A-003). The cell previously said that cross-tenant
+INSERT, UPDATE and DELETE succeed. That was factually wrong: once RLS is enabled, a command that
+no policy covers is denied by default. The requirement is unchanged: a protected table has
+exactly the canonical `FOR ALL` policy with both `USING` and `WITH CHECK` (§4), and the catalog
+checks reject a `FOR SELECT`-only policy (command coverage and missing `WITH CHECK`).
 
 Faults on **role attributes** (`BYPASSRLS`, `SUPERUSER`, role membership) need a role with
 `CREATEROLE`, which the owner does not have. They are demonstrated in CI with the PostgreSQL
@@ -819,3 +844,228 @@ redesign security document §2.
   8. The verification strategy of §11: database-enumerated inventory, catalog checks, enforcement
      tests, broken-configuration demonstrations, and the blocking or reported performance checks.
   9. The implementation plan and acceptance criteria above.
+
+## Implementation notes (R1a, 2026-12-06)
+
+Recorded with the R1a backend implementation. They describe how the accepted decisions were
+implemented and do not change any of them. The implementation awaits independent security review
+before merge authorization.
+
+**Where things are:**
+
+| Item | Location |
+|---|---|
+| Reader function (§2) | `apps/core/migrations/0001_tenant_context_function.py`; text identical to §2 |
+| Tenant context (§2) | `apps/core/tenant_context.py`: `tenant_transaction()`, `current_tenant()`, `TenantContextConflict`, `TenantContextNotOutermostError`, `migration_tenant_context()`, the request-finished check |
+| Policy template and operation (§4, §11.5) | `apps/core/db/row_level_security.py`: `EnableTenantRowLevelSecurity`, canonical constants |
+| Model flag and frozen Phase 1 list (§5) | `apps/organizations/tenancy.py`: `TenantScopedModel.row_level_security`, `PHASE1_APPLICATION_SCOPED_MODELS` |
+| Request boundary (§5.1) | `apps/organizations/scoping.py`: `TenantTransactionViewMixin`, `StreamingResponseRefused`, `ErrorResponseQueryRefused` |
+| Inventory (§11.1) | `apps/core/db/table_inventory.py` |
+| Catalog checks (§11.2) | `apps/core/db/row_level_security_checks.py`; `manage.py verify_row_level_security`; `make verify-row-level-security` |
+| Fixtures | `tests/fixtures_app`: `ProtectedParent`, `ProtectedChild` (migration `0003_protected_fixtures`), protected endpoints, inventory extension |
+| Tests | `tests/security/test_row_level_security.py`, `…_verification.py`, `…_migrations.py`, `…_performance.py`, `…_routes.py`, `test_tenant_transaction_boundary.py` |
+
+**Implementation details within the accepted design:**
+
+1. **Composite foreign keys.** The catalog check requires *every* foreign key from a protected
+   table to another protected table to be composite and to include `organization_id`. The
+   template therefore declares such Django foreign keys with `db_constraint=False` and adds the
+   composite key with `RunSQL` (`DEFERRABLE INITIALLY DEFERRED`), so the composite key is the only
+   database constraint.
+2. **Model flag in migrations.** Historical models in migrations do not carry class attributes,
+   so `EnableTenantRowLevelSecurity` cannot read `row_level_security`. The flag is enforced by the
+   meta-test and the catalog checks (flag ⇔ `PROTECTED` in the inventory). The operation validates
+   everything else it can: PostgreSQL, atomic migration, a non-null `organization` foreign key to
+   `organizations.Organization`, no implicit many-to-many, an existing ordinary table with
+   `organization_id uuid NOT NULL`, no existing policy, and the reader function. Unmanaged and
+   proxy models are skipped, like every Django schema operation.
+3. **Owner role.** No setting names the owner role, so the checks take the owner of
+   `django_migrations` (the role that runs migrations) as the owner role.
+4. **Phase 1 tables.** The frozen set contains `organizations_membership`,
+   `organizations_invitation`, `organizations_invitationrole`, `organizations_invitationemail`
+   (the invitation outbox, which has no `organization_id`), `rbac_role`, `rbac_role_permissions`
+   (the implicit many-to-many of role permissions) and `rbac_membershiprole`. `audit_auditlog` is
+   `EXEMPT` (ADR-0016). Everything else in the R1a database is `GLOBAL`.
+5. **Test-only relations.** The fixture tables exist only in the test database. They are
+   registered through `ROW_LEVEL_SECURITY_INVENTORY_EXTENSIONS` (test settings only). An extension
+   cannot reclassify a registered relation or add a Phase 1 table. The existing test-only
+   `TenantNote` (ADR-0015 matrix) is `EXEMPT` with a reason.
+6. **Request-finished check (§5.1 point 9)** is connected when `TENANT_CONTEXT_REQUEST_CHECK` is
+   true (test settings) or, by default, when `DEBUG` is true. It asserts after every request that
+   no tenant transaction is open and that the setting is NULL or empty.
+7. **Mixin configuration.** `TenantTransactionViewMixin` extends `OrganizationScopedViewMixin`
+   and raises `ImproperlyConfigured` at class definition if its `tenant_model` is not protected. A
+   route meta-test checks both directions over the production and test URLconfs. No production
+   route uses it in R1a.
+8. **Commit failures** raise from the end of the block and are converted by the existing Problem
+   Details handler into a 500 response; the rendered success body is discarded.
+9. **Role-attribute faults (§11.4)** run in CI with the service container's bootstrap superuser
+   (`AEMS_SUPERUSER_DATABASE_URL`, mandatory there through `AEMS_REQUIRE_SUPERUSER_TESTS`) and are
+   reverted in `finally`. Captured-catalog tests cover the same rules everywhere.
+10. **Deployment pre-flight.** The repository has no deployment pipeline. CI runs
+    `verify_row_level_security` after `migrate` in the test job and inside the production Docker
+    image; operators run it after every `migrate`, with the runtime `DATABASE_URL`, before
+    serving traffic (`SECURITY.md`).
+
+**Observations for the record (no design change):**
+
+- **§11.4, "Policy recreated `FOR SELECT` only".** PostgreSQL denies any command that no policy
+  covers once RLS is enabled, so writes **fail closed**. The table cell was corrected on
+  2026-12-07 (R1A-003, factual correction; see the review corrections below).
+- **Views under FORCE.** A view without `security_invoker` runs with its owner's rights. Because
+  the owner is bound by FORCE and the policy applies `TO PUBLIC`, such a view is still filtered by
+  the caller's tenant context today. It would leak if its owner bypassed RLS (a superuser, or an
+  owner without FORCE). The catalog check rejects such views regardless, as specified.
+- **Performance (§11.6)**, measured locally on PostgreSQL 16 with 50 organizations and 200,000
+  rows per fixture table:
+  - every representative query evaluates the reader function once, as an InitPlan;
+  - a typical tenant's list query and parent-child join use the `organization_id` index;
+  - primary-key lookups use the `(id, organization_id)` unique index.
+  Timings (best of three, reported only): list 0.24 ms with RLS against 0.21 ms
+  application-only; primary key 0.03 ms against 0.01 ms; parent-child join 4.8 ms against 0.6 ms
+  for a small tenant. For the large tenant: list 31 ms against 21 ms; join 30 ms against 73 ms.
+  CI records the same table in its job summary. No threshold is enforced, as decided. These
+  first figures compared unlike query shapes; R1A-006 below explains them.
+
+### Review corrections (R1a, 2026-12-07)
+
+Findings of the independent security review of the R1a implementation. None changes an accepted
+decision; R1A-003 is a factual correction of §11.4.
+
+- **R1A-003, §11.4 `FOR SELECT`-only policy.** The table cell is corrected (footnote there).
+  Proven on PostgreSQL 16.15 with a scratch table and in
+  `test_select_only_policy_is_reported_and_writes_fail_closed`: with the fault and tenant context
+  A, reads return only A's rows, INSERT for A and for B raise `new row violates row-level security
+  policy`, and UPDATE and DELETE of A's rows, B's rows or all rows affect no row. The catalog
+  checks still reject the policy (command coverage and missing `WITH CHECK`).
+- **R1A-004, `filelock`.** The lock moved from 4.2.12 (30 advisories, all fixed in 4.3.0) to
+  **4.3.0**, the first fixed release and the newest patch release at least 14 days old (released
+  2026-11-22), so no dependency-age exception is needed. An earlier commit of this pull request had
+  locked 4.3.3 (released 2026-12-04); it is superseded. `filelock` is a development-only
+  transitive dependency (pre-commit through virtualenv and python-discovery; pip-audit's cache).
+  Its PyPI files carry Trusted Publishing provenance from `tox-dev/filelock`, and it satisfies every
+  dependent's constraint. `pyproject.toml` is unchanged.
+- **R1A-005, lazy error responses (§5.1 point 6).** Error responses are rendered after the block,
+  without tenant context, as specified. A handler that put lazy data (a queryset, or a generator
+  that queries) into an error body would have run that query after the rollback; RLS returned no
+  rows, so the body silently claimed an empty result. The mixin now renders error responses itself,
+  still after the block, with a database execute-wrapper that refuses every query on every
+  connection (`ErrorResponseQueryRefused`). The SQL never runs; the client receives the generic
+  500 Problem Details response and the cause is logged server-side. Materialized error bodies,
+  including generators that do not query, render unchanged. The transaction boundary, rollback
+  rules and Phase 1 views are unchanged.
+- **R1A-006, small-tenant join.** Reproduced on PostgreSQL 16.15 (50 organizations; 200,000 rows
+  per fixture table, one tenant with 151,000 and 49 with 1,000; default configuration with
+  `work_mem` 4 MB and `jit` on) over 40 interleaved repetitions per variant, with no-RLS
+  variants run as the bootstrap superuser so they could be interleaved. Medians (p10 to p90):
+
+  | Parent-child join | Small tenant | Large tenant |
+  |---|---:|---:|
+  | RLS only (benchmark query, no `organization_id` predicate) | 3.51 ms (3.28–4.43) | 30.2 ms |
+  | No RLS, `organization_id = (SELECT $1)` on both tables | 3.44 ms (3.24–4.43) | 30.8 ms |
+  | RLS + application filter (production shape) | 0.69 ms (0.66–0.78) | 85.0 ms |
+  | No RLS, literal filter (previous baseline) | 0.57 ms (0.53–0.64) | 82.3 ms |
+  | No RLS, literal filter on both tables | 0.55 ms (0.52–0.61) | 81.5 ms |
+
+  - **Cause: the plan-time row estimate, not RLS.** The policy compares `organization_id` with an
+    InitPlan parameter, unknown when the plan is made, so the planner estimates 4,000 rows per
+    tenant (rows divided by distinct organizations) instead of using the tenant's statistics.
+    For the small tenant (1,000 rows) that estimate selects a parallel Gather Merge, whose worker
+    start-up accounts for most of the 3.5 ms, and a nested loop with 51 index probes (227
+    buffers). A literal value selects a hash join without workers (31 buffers). A query without
+    RLS but with `(SELECT $1)` reproduces the same plan and time exactly.
+  - **Policy evaluation is not involved.** In every plan the reader function is an InitPlan
+    evaluated once (`loops=1`); index conditions use `organization_id = $0`.
+  - **Production queries carry the literal.** `for_organization()` stays mandatory, so ORM queries
+    include `organization_id = <value>`, and PostgreSQL combines it with the policy into a one-time
+    filter. That shape plans like the baseline: +0.12 ms on the small join.
+  - **Remaining RLS cost.** The one-time filter is a `Result` node through which every scanned
+    row passes: about 40 ns per row. It is visible only when a query scans a large tenant without
+    a selective index, for example the large tenant's ordered list: 30.3 ms against 24.2 ms (the
+    same plan and buffers otherwise).
+  - **Large-tenant join.** The generic estimate happens to favour a nested loop that stops at
+    `LIMIT 50` (30 ms), whereas the literal plan hash-joins the whole tenant (82 ms). This is
+    planner behaviour on this fixture, not an RLS effect.
+  - **Outcome.** No material RLS regression. Nothing was changed in the policy, indexes or
+    configuration. The CI report now shows the production shape (*RLS + application filter*) next
+    to *RLS only* and the baseline. Product tables in R2 should index their ordered list queries
+    with keys leading with `organization_id`; that is a per-query design decision for R2 and is
+    not part of R1a.
+
+### Review corrections (R1a, 2026-12-08)
+
+Findings R1A-007 to R1A-012 of the second security review. None changes an accepted decision:
+R1A-007 and R1A-008 enforce §5.1 points 7 and 8 (text added there), and the others extend the
+§11.2 role checks.
+
+- **R1A-007, false success after rollback.** Reproduced: a handler that wrote a row, caught the
+  `IntegrityError` of a second insert and returned 201 sent `201 {"ok": true}` with nothing
+  stored. Fixed as described in §5.1 point 7. Tests (real PostgreSQL, through the request stack):
+  swallowed `IntegrityError`, swallowed raw-cursor error (only the server transaction status shows
+  it) and `set_rollback(True)` followed by 200 each give a 500 Problem Details response and roll
+  back the earlier valid write; the rollback flag is never cleared; a later request on the same
+  persistent connection is isolated; no tenant context remains. Returned 400/404/409/500 keep their
+  status and roll back, deferred-constraint failures at commit give a 500, and successes commit
+  (existing tests, unchanged). Removing the check makes these tests fail.
+- **R1A-008, `on_commit()` false failure.** Reproduced: a callback that raised after COMMIT gave
+  a 500 although the row was committed (`test_isolated_reproduction_...` keeps this as a test).
+  The only callback registered in the code base, `security_events.emit_after_commit()`, now uses
+  `robust=True`; `emit()` already caught sink errors, so its behaviour is unchanged. Contract and
+  enforcement are in §5.1 point 8. A test pins the Django 5.2 commit-hook tuple
+  `(savepoint ids, callable, robust)` that the refusal reads.
+- **R1A-009, owner role.** The owner role (owner of `django_migrations`, which must also own the
+  protected tables and the reader function, as already checked) must exist and have no
+  `SUPERUSER`, `BYPASSRLS`, `CREATEROLE` or `REPLICATION`, and no membership in a superuser,
+  bypass, replication or privileged predefined role; missing information fails closed. FORCE binds
+  the owner only while this holds. `CREATEDB` stays allowed: the documented role setup grants it so
+  the test runner can create its database. Fault tests assign each attribute and membership with
+  the bootstrap superuser and restore the role in `finally`. Production role grants and ownership
+  are unchanged.
+- **R1A-010, runtime-role privileges.** Added: `REPLICATION`, and membership in any role with
+  `REPLICATION` or in `pg_read_server_files`, `pg_write_server_files`,
+  `pg_execute_server_program`, `pg_read_all_data`, `pg_write_all_data` or
+  `pg_create_subscription`, next to the existing owner, superuser and `BYPASSRLS` memberships.
+  Role attributes are never inherited, so they are checked on the role itself; memberships are
+  checked transitively (`pg_has_role(..., 'MEMBER')`), and the report says whether the role
+  inherits the privileges (`USAGE`) or can activate them with `SET ROLE` (`SET`, PostgreSQL 16;
+  before 16 every member can). Every such membership is refused, even one with neither INHERIT
+  nor SET. The existing SUPERUSER, BYPASSRLS, CREATEROLE, CREATEDB, TRUNCATE/TRIGGER/REFERENCES
+  and schema-CREATE checks are unchanged.
+- **R1A-011, connection identity.** The command now requires the connection it reads the catalog
+  on to be the runtime role: `session_user` and `current_user` must both equal
+  `DJANGO_DB_RUNTIME_ROLE`. A superuser session that `SET ROLE`s to the runtime role, or the owner's
+  connection, fails. Owner and runtime connections stay separate (`DATABASE_OWNER_URL` for
+  migrations, `DATABASE_URL` for the application); no credentials are hard-coded. CI already runs
+  the command on the runtime connection (tests job and Docker job). Deployment pre-flight: run
+  migrations with the owner URL, then `manage.py verify_row_level_security` with exactly the
+  runtime `DATABASE_URL` the application will use.
+- **R1A-012, schema and database privileges.** Assessed on the documented role setup
+  (`docker/postgres/init/01-create-app-role.sh`, PostgreSQL 16.15):
+  - the only application schema is `public`, owned by the owner role; the runtime role has `USAGE`
+    only and no `CREATE` on the database (database ACL `aems_app=c`);
+  - no `SECURITY DEFINER` function exists in any non-system schema, and no view exists outside
+    `public`; the only extension is `plpgsql`;
+  - no role other than the bootstrap superuser has `SUPERUSER`, `BYPASSRLS` or `REPLICATION`, and
+    neither application role belongs to a privileged predefined role;
+  - `search_path`: the reader function pins `search_path=pg_catalog`, and policies reference it by
+    OID, so objects on another schema cannot replace it; the runtime role cannot create schemas or
+    objects to shadow anything.
+  No exploitable path was found. The checks are extended so the assumptions are enforced: `CREATE`
+  on the database and on every non-system schema, `SECURITY DEFINER` functions in every
+  non-system schema, and views outside `public` that read from `public`. `TEMPORARY` is not
+  checked: databases grant it to `PUBLIC` by default (Django's test database keeps it), and
+  temporary tables are visible only to the session that creates them and are not exempt from
+  row-level security. No database privilege was changed.
+- **Deferred findings (no R1a invariant is violated; each fails closed or cannot occur yet):**
+  - *Inventory freeze.* The Phase 1 allowlist is a frozen set and settings extensions cannot add
+    to it; tables with another tenant column name (for example `org_id`) are not recognised as
+    tenant tables. Risk: a future table could bypass classification by naming. Mitigation today:
+    review, and the model flag check. Proposed for R2: pin the allowlist by hash and recognise
+    foreign keys to `organizations_organization` regardless of column name.
+  - *Migration context nesting.* A nested `migration_tenant_context()` clears the setting to `''`
+    on exit; the outer block then sees no tenant (fails closed, no cross-tenant access).
+  - *Request-finished open-transaction detection* runs in debug and test builds only; production
+    relies on the transaction-local setting, which cannot outlive the transaction.
+  - *Protected-table cascades.* `ON DELETE CASCADE` between protected tables runs as the table
+    owner without row-level security on the cascaded rows; composite same-organization keys keep
+    them in one organization. Only relevant once R2 adds product tables.

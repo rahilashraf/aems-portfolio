@@ -69,7 +69,7 @@ docker-migrate: ## Apply migrations inside the backend container (as the owner r
 
 # ------------------------------------------------------------------ django (host)
 .PHONY: run migrate makemigrations check check-migrations check-no-auth-tables \
-	verify-runtime-privileges shell sendtestemail docker-sendtestemail \
+	verify-runtime-privileges verify-row-level-security shell sendtestemail docker-sendtestemail \
 	deliver-reset-emails docker-deliver-reset-emails
 run: ## Run the dev server on the host (needs the compose db running)
 	$(MANAGE) runserver
@@ -91,6 +91,9 @@ check-no-auth-tables: ## Fail if Django's default auth/admin/session tables exis
 
 verify-runtime-privileges: ## Fail unless DATABASE_URL's role can only read/append the audit log
 	$(MANAGE) verify_runtime_privileges
+
+verify-row-level-security: ## Fail unless row-level security, the table inventory and roles are safe
+	$(MANAGE) verify_row_level_security
 
 shell: ## Django shell (host)
 	$(MANAGE) shell

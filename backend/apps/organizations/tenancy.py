@@ -36,6 +36,15 @@ them and must not be used to write tenant rows without review:
 A database trigger or row-level security (ADR-0003, Phase 2) would be needed for database-level
 immutability.
 
+Row-level security (ADR-0022)
+-----------------------------
+Product models (R2 onward) declare ``row_level_security = True`` and protect their table with
+``apps.core.db.row_level_security.EnableTenantRowLevelSecurity`` in the migration that creates it.
+PostgreSQL then enforces the tenant independently of these application checks, including against
+moves to another organization. Phase 1 models keep application-only isolation (Option B): they are
+listed in the frozen :data:`PHASE1_APPLICATION_SCOPED_MODELS` and do not set the flag. A meta-test
+requires every tenant model to be one or the other, so none can silently skip row-level security.
+
 The default manager still returns all rows, because Django internals (admin, migrations, related
 lookups, deletion collectors) require it. Cross-tenant reads are confined to named selectors
 (``apps.organizations.selectors``), each documented as a narrow bypass. These are the paths that
@@ -43,7 +52,7 @@ PostgreSQL row-level security (Phase 2, ADR-0003) would have to allow explicitly
 """
 
 from collections.abc import Iterable
-from typing import TYPE_CHECKING, Any, Self
+from typing import TYPE_CHECKING, Any, ClassVar, Self
 
 from django.db import models
 
@@ -55,6 +64,17 @@ if TYPE_CHECKING:
 TENANT_FIELD = "organization"
 TENANT_ATTNAME = f"{TENANT_FIELD}_id"
 _TENANT_FIELDS = frozenset({TENANT_FIELD, TENANT_ATTNAME})
+# Tenant models isolated by the application only (ADR-0022 Option B), frozen at the R1a baseline.
+# Adding to this set is a reviewed change to ADR-0022, not a code change.
+PHASE1_APPLICATION_SCOPED_MODELS = frozenset(
+    {
+        "organizations.Membership",
+        "organizations.Invitation",
+        "organizations.InvitationRole",
+        "rbac.Role",
+        "rbac.MembershipRole",
+    }
+)
 # Model.save() positional parameters (deprecated by Django, still accepted).
 _SAVE_POSITIONAL = ("force_insert", "force_update", "using", "update_fields")
 
@@ -129,6 +149,9 @@ class TenantScopedModel(BaseModel):
     )
 
     objects = TenantManager()
+
+    # True for models whose table is protected by PostgreSQL row-level security (ADR-0022).
+    row_level_security: ClassVar[bool] = False
 
     # The organization id this instance was loaded with (UNKNOWN if deferred or never loaded).
     _loaded_organization_id: Any = UNKNOWN

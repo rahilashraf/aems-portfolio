@@ -20,11 +20,16 @@ Every tenant endpoint lives under ``/api/v1/organizations/{org_id}/…`` and use
    belonging to organization A used under organization B's URL is "not found".
 """
 
+from contextlib import ExitStack
 from typing import Any, cast
 
 import structlog
 from django.core.exceptions import ImproperlyConfigured, ValidationError
+from django.db import connection, connections, transaction
 from django.db.models import QuerySet
+from django.http import HttpRequest
+from django.http.response import HttpResponseBase
+from psycopg import pq
 from rest_framework import exceptions, serializers
 from rest_framework.request import Request
 
@@ -32,6 +37,7 @@ from apps.accounts.models import User
 from apps.audit import services as audit
 from apps.core.api.permissions import is_authenticated
 from apps.core.net import client_ip as request_client_ip
+from apps.core.tenant_context import tenant_transaction
 
 from .models import Membership, Organization
 from .selectors import resolve_active_membership
@@ -107,6 +113,196 @@ class OrganizationScopedViewMixin:
         return self.get_scoped_queryset()
 
 
+class StreamingResponseRefused(RuntimeError):  # noqa: N818 - name fixed by ADR-0022
+    """A protected view returned a streaming response (ADR-0022 §5.1 point 10).
+
+    Streaming bodies are iterated after the tenant transaction has ended, so without tenant
+    context. Protected views refuse them; the transaction rolls back and the client gets a 500.
+    """
+
+
+class ErrorResponseQueryRefused(RuntimeError):  # noqa: N818 - parallel to StreamingResponseRefused
+    """An error response of a protected view tried to query the database while rendering.
+
+    Error responses are rendered after the tenant transaction has rolled back, without tenant
+    context (ADR-0022 §5.1 point 6), so their bodies must be fully materialized. Lazy data (a
+    queryset, or a generator that queries) is refused before its SQL runs; the client gets a
+    generic 500 and the cause is logged server-side.
+    """
+
+
+class TenantTransactionRolledBack(RuntimeError):  # noqa: N818 - parallel to StreamingResponseRefused
+    """A protected handler returned a success while its transaction was marked for rollback.
+
+    This happens when a handler catches a database error (``IntegrityError``) inside the tenant
+    transaction, or calls ``transaction.set_rollback(True)``, and still returns 2xx or 3xx. Leaving
+    the block would roll back silently, so the client would receive a success for an uncommitted
+    change (ADR-0022 §5.1 point 7). It is raised inside the block: the transaction rolls back and
+    the client gets the generic 500.
+    """
+
+
+class CommitCallbackRefused(RuntimeError):  # noqa: N818 - parallel to StreamingResponseRefused
+    """A protected handler registered an ``on_commit()`` callback without ``robust=True``.
+
+    A non-robust callback that raises after COMMIT turns a committed change into a 500, inviting
+    a retry of an operation that already happened. Protected handlers must register
+    ``transaction.on_commit(func, robust=True)``: a failing callback is then logged and the
+    committed response stands (ADR-0022 §5.1 point 8). Work that must not be lost belongs in a
+    transactional outbox, not in a callback. The refusal is raised inside the block, before
+    COMMIT, so nothing is committed.
+    """
+
+
+def _commit_callback_entries() -> list[Any]:
+    return list(getattr(connection, "run_on_commit", None) or [])
+
+
+def _is_robust(entry: Any) -> bool:
+    # Django >= 4.2 stores (savepoint ids, callable, robust); anything else is treated as fragile.
+    return isinstance(entry, tuple) and len(entry) == 3 and entry[2] is True  # noqa: PLR2004
+
+
+def _callback_name(entry: Any) -> str:
+    func = entry[1] if isinstance(entry, tuple) and len(entry) > 1 else entry
+    return getattr(func, "__qualname__", type(func).__name__)
+
+
+def _transaction_failed_in_server() -> bool:
+    # A database error caught around a raw cursor does not set Django's rollback flag, but
+    # PostgreSQL has aborted the transaction and would turn COMMIT into a silent ROLLBACK.
+    raw = getattr(connection, "connection", None)
+    info = getattr(raw, "info", None)
+    return info is not None and info.transaction_status == pq.TransactionStatus.INERROR
+
+
+def _ensure_commit_is_safe() -> None:
+    """Raise, inside the tenant transaction, if committing would mislead the client."""
+    if transaction.get_rollback() or _transaction_failed_in_server():
+        raise TenantTransactionRolledBack(
+            "The protected transaction is marked for rollback but the handler returned a success."
+        )
+    fragile = sorted(_callback_name(e) for e in _commit_callback_entries() if not _is_robust(e))
+    if fragile:
+        raise CommitCallbackRefused(
+            "Protected handlers must register on_commit() callbacks with robust=True: "
+            + ", ".join(fragile)
+        )
+
+
+def _refuse_query(*_args: Any, **_kwargs: Any) -> Any:
+    raise ErrorResponseQueryRefused(
+        "Error responses of protected views are rendered without tenant context and must not "
+        "query the database; materialize the data in the handler."
+    )
+
+
+class TenantTransactionViewMixin(OrganizationScopedViewMixin):
+    """Dispatch-level tenant transaction for views of row-level-security protected models.
+
+    ADR-0022 §5.1. Only views whose ``tenant_model`` declares ``row_level_security = True`` use it
+    (route meta-test); Phase 1 views keep :class:`OrganizationScopedViewMixin` and their existing
+    transaction semantics. Place it **before** the project base view class::
+
+        class ThingView(TenantTransactionViewMixin, AemsGenericAPIView):
+            tenant_model = Thing  # row_level_security = True
+
+    Request lifecycle:
+
+    1. ``initial()`` runs first, in autocommit and without tenant context: authentication,
+       membership resolution (with its committed ``tenant.access_denied`` event), permission
+       checks, throttles and tenant body-field rejection behave exactly as in Phase 1.
+    2. The handler runs inside :func:`~apps.core.tenant_context.tenant_transaction` for the
+       organization of the **resolved membership** (never a URL or body value).
+    3. A successful response is finalized and **rendered inside the transaction**, so lazy data is
+       materialized with the tenant context, then the transaction commits.
+    4. A raised exception leaves the block (rollback) before ``handle_exception()`` builds the
+       response; a returned status >= 400 is marked for rollback. Error responses are rendered
+       after the block, without tenant context, with every database query refused
+       (:class:`ErrorResponseQueryRefused`): lazy data in an error body becomes a generic 500
+       instead of being evaluated outside the transaction.
+    5. Before a success leaves the block, a transaction marked for rollback (a swallowed database
+       error, ``set_rollback(True)``) raises :class:`TenantTransactionRolledBack`, and an
+       ``on_commit()`` callback without ``robust=True`` raises :class:`CommitCallbackRefused`:
+       both roll back and become a generic 500. A failure at commit is handled like any other
+       exception: the rendered success body is discarded.
+    6. Streaming responses are refused (:class:`StreamingResponseRefused`).
+
+    Constraints for handlers: ``transaction.atomic(durable=True)`` (security events) cannot run
+    inside the block; record security events after it. ``transaction.on_commit()`` callbacks must
+    be registered with ``robust=True``, run without tenant context and must not query protected
+    tables.
+    """
+
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        super().__init_subclass__(**kwargs)
+        model = cls.__dict__.get("tenant_model")
+        if model is not None and not getattr(model, "row_level_security", False):
+            msg = (
+                f"{cls.__name__}: TenantTransactionViewMixin is only for views of row-level-"
+                f"security protected models; {model.__name__} is not protected."
+            )
+            raise ImproperlyConfigured(msg)
+
+    def dispatch(self, request: HttpRequest, *args: Any, **kwargs: Any) -> HttpResponseBase:
+        view: Any = self
+        view.args = args
+        self.kwargs = kwargs
+        drf_request = view.initialize_request(request, *args, **kwargs)
+        view.request = drf_request
+        view.headers = view.default_response_headers
+
+        response: Any
+        finalized = False
+        try:
+            view.initial(drf_request, *args, **kwargs)
+            handler = self._tenant_handler(drf_request)
+            with tenant_transaction(self.membership.organization_id):
+                response = handler(drf_request, *args, **kwargs)
+                if getattr(response, "streaming", False):
+                    raise StreamingResponseRefused(
+                        "Protected views cannot return streaming responses."
+                    )
+                if response.status_code >= 400:  # noqa: PLR2004
+                    transaction.set_rollback(True)
+                else:
+                    response = view.finalize_response(drf_request, response, *args, **kwargs)
+                    finalized = True
+                    if callable(getattr(response, "render", None)) and not response.is_rendered:
+                        response.render()
+                    _ensure_commit_is_safe()
+        except Exception as exc:
+            response = view.handle_exception(exc)
+            finalized = False
+        if not finalized:
+            response = view.finalize_response(drf_request, response, *args, **kwargs)
+            try:
+                self._render_without_database(response)
+            except ErrorResponseQueryRefused as exc:
+                response = view.handle_exception(exc)
+                response = view.finalize_response(drf_request, response, *args, **kwargs)
+                self._render_without_database(response)
+        view.response = response
+        return cast(HttpResponseBase, response)
+
+    @staticmethod
+    def _render_without_database(response: Any) -> None:
+        """Render an error response after the block, refusing any database access."""
+        if not callable(getattr(response, "render", None)) or response.is_rendered:
+            return
+        with ExitStack() as stack:
+            for alias_connection in connections.all():
+                stack.enter_context(alias_connection.execute_wrapper(_refuse_query))
+            response.render()
+
+    def _tenant_handler(self, request: Request) -> Any:
+        view: Any = self
+        method = (request.method or "").lower()
+        if method in view.http_method_names:
+            return getattr(view, method, view.http_method_not_allowed)
+        return view.http_method_not_allowed
+
+
 def reject_tenant_body_fields(request: Request) -> None:
     """Layer 2: a request body may never name the organization."""
     if request.method in ("GET", "HEAD", "OPTIONS", "DELETE"):
@@ -166,7 +362,9 @@ __all__ = [
     "ORGANIZATION_URL_KWARG",
     "TENANT_BODY_KEYS",
     "OrganizationScopedViewMixin",
+    "StreamingResponseRefused",
     "TenantScopedPrimaryKeyRelatedField",
+    "TenantTransactionViewMixin",
     "get_scoped_object_or_404",
     "reject_tenant_body_fields",
     "tenant_serializer_context",
