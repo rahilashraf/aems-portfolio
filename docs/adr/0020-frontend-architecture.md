@@ -460,6 +460,119 @@ These are configuration, not code. Nothing is deployed in Phase 1. Each item mus
 - Deployment.
 - The Phase 2 PostgreSQL RLS prerequisite is unchanged (ADR-0003).
 
+## Decision (Part 3: R1b, account UI)
+
+R1b (roadmap R1, authorized under ADR-0021 and ADR-0022) adds the authentication and account
+pages on top of FE-1A and FE-1B without replacing either. It uses no new dependency, no new
+session mechanism and no backend change: every endpoint already existed in
+`docs/api/openapi.yaml` and is now in the frontend contract test.
+
+### Pages and routes
+
+| Route | Access | API |
+|---|---|---|
+| `/sign-in?next=` | public | `POST /auth/login/` |
+| `/signed-out?next=` | public | none; links to sign-in, carrying `next` |
+| `/forgot-password` | public | `POST /auth/password/reset/` (202, same text always) |
+| `/reset-password#uid=…&token=…` | public | `POST /auth/password/reset/confirm/` (204) |
+| `/account/password` | signed in | `POST /auth/password/change/` |
+| `/account/sessions` | signed in | `GET /auth/sessions/?page_size=100`, `POST /auth/sessions/revoke-others/` |
+| account menu → Sign out | signed in | `POST /auth/logout/` (refresh cookie + CSRF) |
+
+The account pages use the organization-less chooser frame with account navigation and a link
+back to `/`. The account menu (sidebar and header) gains Change password, Sessions and Sign out.
+
+### Sign-in
+
+- The form posts JSON; the password is never in a URL, storage or log, and is cleared after a
+  failed attempt.
+- Django sets the HttpOnly refresh cookie. **The login response's access token is not kept**:
+  the signed-in pages restore the session from the cookie through the FE-1B bootstrap, so
+  `SessionProvider` stays the only token holder.
+- Every 401 shows one message ("The email address or password is incorrect."), as the backend
+  returns one 401 for unknown, wrong and inactive accounts.
+- A 429 disables submission for `Retry-After` seconds, with a countdown on the button.
+- `next` is followed only through `safeNextPath`. It accepts a same-origin, rooted path. It refuses:
+  - a scheme or host;
+  - `//` and backslashes;
+  - control characters;
+  - `/api/`;
+  - the authentication pages.
+  Anything else goes to `/`.
+
+### Sign-out and session end
+
+- `signOut()` revokes on the server first (`POST /auth/logout/`, which always answers 204, also
+  for an expired session). Only then does it drop the tab's state, forget the last-organization
+  hint and broadcast the end. If the server cannot be reached, the user stays signed in and is
+  told so. A live session is never left behind a signed-out screen.
+- The cross-tab message gains an optional `reason` (`signed-out` or `expired`), still with no
+  token or user data.
+- An unauthenticated tab goes to `/signed-out?next=<current path>`, so signing in returns there.
+  A deliberate sign-out, in this tab or another, goes to plain `/signed-out`.
+
+### Password reset
+
+- The link's `uid` and `token` are read from the fragment after hydration (also on `hashchange`),
+  validated against the documented charset and lengths, and kept only in component state.
+- The fragment is removed at once with `history.replaceState`, so no history entry keeps it.
+- The page also sets `Referrer-Policy: no-referrer` through metadata.
+- A completed reset broadcasts session end to this browser's other tabs, because the backend
+  revoked every session.
+- Invalid, expired, used and malformed links all show one "can't be used" state with a link to
+  request a new one.
+
+### Change password
+
+- The backend revokes every session and returns a new access token and refresh cookie for the
+  caller. The page adopts the token through `adoptToken()`, so this browser stays signed in and
+  other devices are signed out.
+- **Masked field errors.** The backend replaces messages on sensitive fields (`SENSITIVE_FIELD_MESSAGE`,
+  "This value is invalid."), so the forms map the field to their own wording:
+  - `current_password` → "The current password is incorrect."
+  - `new_password` → the backend's validator rules in plain language (no new policy; the
+    configurable minimum length is not shown because no API exposes it).
+- Confirmation matching is the only rule checked client-side.
+
+### Sessions
+
+- The list shows only what the API returns:
+  - sign-in time;
+  - last refresh;
+  - expiry;
+  - the IP address and raw user agent recorded at sign-in;
+  - "This browser" for `current`.
+  Nothing is derived (no device names or locations) and no token is part of the response.
+- "Sign out other sessions" needs confirmation in an alert dialog. Afterwards it shows the count
+  and refreshes the list.
+
+### Testing
+
+- Unit and component tests (Vitest, MSW, axe) cover:
+  - validation;
+  - loading;
+  - API and network errors;
+  - rate limiting;
+  - password visibility;
+  - generic anti-enumeration answers;
+  - the fragment handling;
+  - the session list and confirmation dialog;
+  - sign-out success and failure;
+  - the redirect validation.
+- `e2e/account.spec.ts` drives the UI against the real backend: sign-in (valid, invalid, unknown,
+  open redirects, organization context), sign-out across tabs, Mailpit-driven reset, change
+  password, and sessions with revoke-others. It runs on desktop Chromium, mobile Chromium and
+  WebKit, with axe in both themes.
+- Tests that change an account use a dedicated seeded account per lane and retry attempt.
+- The seed waits for `Retry-After` when the backend's invitation limit is reached; no limit is
+  relaxed for tests.
+
+### Not in R1b
+
+- Product rename and metadata (R1c); R2 and later features.
+- Revoking a single other session (the API exists; the approved scope is "sign out other sessions").
+- MFA, SSO and self-service registration.
+
 ## Alternatives considered
 
 - **shadcn CLI generation:** not possible from the build environment; vendoring from the tagged

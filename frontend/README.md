@@ -5,8 +5,9 @@ Next.js web application for AEMS. **Phase 1 Frontend:**
 - **FE-1A:** foundation, design system and application shell.
 - **FE-1B:** same-origin API proxy, session foundation, organization context and the read-only
   pages.
+- **R1b:** sign-in, sign-out, password reset and change, and session management.
 
-Sign-in, sign-out and password management arrive with FE-2. Architecture and decisions:
+Architecture and decisions:
 [ADR-0020](../docs/adr/0020-frontend-architecture.md). Security model and deployment gate:
 [SECURITY.md](../SECURITY.md).
 
@@ -81,6 +82,11 @@ Notes:
 - **Rate limits are real.** Django's per-IP and per-account limits apply as in production. Re-run
   against a fresh stack (`stack.sh down`, then `up` and seed again) rather than repeatedly
   against the same one within 15 minutes.
+- **Account tests** (`e2e/account.spec.ts`) sign in through the UI and change passwords and
+  sessions, so the seed gives each a dedicated account per lane and retry attempt. The password
+  reset test runs the backend's `deliver_password_reset_emails` command through
+  `stack.sh manage` (`E2E_STACK_SCRIPT` can point at an equivalent wrapper) and reads the link
+  from Mailpit. Seeding waits for `Retry-After` if the backend's invitation limit is reached.
 - **Browsers:** install them with `pnpm exec playwright install chromium webkit`, or point
   `PW_CHROMIUM_EXECUTABLE` at an existing Chromium. Set `E2E_NO_BUILD=1` to reuse an
   already-built backend image.
@@ -92,7 +98,12 @@ Notes:
 | `/`                     | Restores the session, then opens the last organization or the chooser                       |
 | `/organizations`        | Organization chooser (`GET /api/v1/organizations/`, 12 per page)                            |
 | `/o/[orgId]`            | Read-only overview: organization profile (with `organization.view`) and the caller's access |
-| `/signed-out`           | Where ended or missing sessions land (no actions until FE-2)                                |
+| `/signed-out`           | Where ended or missing sessions land; links to sign-in, keeping `?next=`                    |
+| `/sign-in`              | Sign-in form (`POST /api/v1/auth/login/`); `?next=` accepts same-origin paths only          |
+| `/forgot-password`      | Password reset request (one generic answer for every address)                               |
+| `/reset-password`       | Reset confirmation from the e-mailed link (`#uid=…&token=…`, fragment removed on read)      |
+| `/account/password`     | Change password (signs out other devices)                                                   |
+| `/account/sessions`     | Active sessions and "Sign out other sessions"                                               |
 | `/api/v1/*`             | Same-origin proxy to `AEMS_API_ORIGIN`                                                      |
 | `/dev/ui`, `/dev/shell` | Review routes, only in builds with `AEMS_ENABLE_DEV_ROUTES=true`                            |
 
