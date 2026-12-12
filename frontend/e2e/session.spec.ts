@@ -10,6 +10,11 @@ function overviewPath() {
   return `/o/${seed().organizations.northwind.id}`;
 }
 
+/** Where a tab goes when its session ends on `path` (R1b: sign-in returns there). */
+function signedOutFrom(path: string) {
+  return `/signed-out?${new URLSearchParams({ next: path })}`;
+}
+
 async function openOverview(page: Page) {
   await page.goto(overviewPath());
   await expect(page.getByRole("heading", { level: 1, name: "Overview" })).toBeVisible();
@@ -31,7 +36,7 @@ test("an anonymous visitor lands on the signed-out page", async ({ page }) => {
   await expect(page).toHaveURL("/signed-out");
   await expect(page.getByRole("heading", { level: 1, name: "You're signed out" })).toBeVisible();
   await page.goto(overviewPath());
-  await expect(page).toHaveURL("/signed-out");
+  await expect(page).toHaveURL(signedOutFrom(overviewPath()));
 });
 
 test("the session is restored on reload, and tokens never leave memory", async ({
@@ -98,7 +103,7 @@ test("a revoked session ends at the next renewal", async ({ page, accounts }) =>
   await openOverview(page);
   await revoke(session);
   await page.clock.fastForward("09:05");
-  await expect(page).toHaveURL("/signed-out");
+  await expect(page).toHaveURL(signedOutFrom(overviewPath()));
 });
 
 test("a revoked session ends on the next API call (reactive refresh)", async ({
@@ -119,7 +124,7 @@ test("a revoked session ends on the next API call (reactive refresh)", async ({
       "/organizations",
     );
   });
-  await expect(page).toHaveURL("/signed-out");
+  await expect(page).toHaveURL(signedOutFrom("/organizations"));
   expect(refreshes).toEqual([401]);
 });
 
@@ -128,7 +133,7 @@ test("a revoked session ends on reload", async ({ page, accounts }) => {
   await openOverview(page);
   await revoke(session);
   await page.reload();
-  await expect(page).toHaveURL("/signed-out");
+  await expect(page).toHaveURL(signedOutFrom(overviewPath()));
   await expect(page.getByRole("heading", { level: 1, name: "You're signed out" })).toBeVisible();
 });
 
@@ -166,7 +171,7 @@ test("ending the session in one tab ends it in every tab", async ({ context, pag
   await expect(second.getByRole("heading", { level: 1, name: "Overview" })).toBeVisible();
   await revoke(session);
   await page.reload(); // this tab discovers the revocation...
-  await expect(page).toHaveURL("/signed-out");
-  await expect(second).toHaveURL("/signed-out"); // ...and tells the other one
+  await expect(page).toHaveURL(signedOutFrom(lakeside));
+  await expect(second).toHaveURL(signedOutFrom(lakeside)); // ...and tells the other one
   await expect(second.getByText("northwind-academy")).toHaveCount(0);
 });

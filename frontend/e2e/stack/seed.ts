@@ -19,6 +19,13 @@ const DOMAIN = "aems-e2e.test";
 
 /** Browser lanes (one per Playwright project) get their own accounts: no shared sessions or limits. */
 export const LANES = ["desktop", "mobile", "webkit", "proxy"] as const;
+/**
+ * R1b account tests sign in through the form (failed attempts count towards per-account limits),
+ * change passwords and revoke sessions, so each gets its own account per lane
+ * and attempt (CI retries once): ACCOUNT_TESTS × 2 accounts, Members of Lakeside University.
+ * Sign-in and sign-out share one (neither changes the account). The proxy lane has no browser.
+ */
+export const ACCOUNT_TESTS = ["signin", "password", "reset", "sessions"] as const;
 /** The chooser lists 12 organizations per page; "many" belongs to more, so pagination is real. */
 const MANY_ORGANIZATIONS = 14;
 
@@ -36,11 +43,21 @@ async function call(
   const headers: Record<string, string> = { Accept: "application/json" };
   if (options.body) headers["Content-Type"] = "application/json";
   if (options.token) headers.Authorization = `Bearer ${options.token}`;
-  const response = await fetch(`${API}${path}`, {
-    method,
-    headers,
-    ...(options.body ? { body: JSON.stringify(options.body) } : {}),
-  });
+  const send = () =>
+    fetch(`${API}${path}`, {
+      method,
+      headers,
+      ...(options.body ? { body: JSON.stringify(options.body) } : {}),
+    });
+  let response = await send();
+  // The seed is one client: honour the backend's own rate limits (e.g. invitation_ip) by waiting
+  // for Retry-After instead of failing. Production limits are never relaxed for the tests.
+  for (let attempt = 0; response.status === 429 && attempt < 3; attempt += 1) {
+    const wait = Number(response.headers.get("retry-after") ?? "60");
+    process.stdout.write(`Rate limited on ${path}; waiting ${wait} s\n`);
+    await new Promise((resolve) => setTimeout(resolve, (wait + 1) * 1000));
+    response = await send();
+  }
   const expected = options.expect ?? [200, 201];
   const text = await response.text();
   if (!expected.includes(response.status)) {
@@ -54,8 +71,11 @@ async function login(email: string, secret: string): Promise<string> {
   return String(body.access_token);
 }
 
+/** `stack.sh` by default; E2E_STACK_SCRIPT points at an equivalent wrapper for a local stack. */
+const STACK = process.env.E2E_STACK_SCRIPT ?? join(here, "stack.sh");
+
 function stack(...args: string[]): string {
-  return execFileSync(join(here, "stack.sh"), args, { encoding: "utf8", env: process.env });
+  return execFileSync(STACK, args, { encoding: "utf8", env: process.env });
 }
 
 async function invitationToken(email: string): Promise<string> {
@@ -198,14 +218,20 @@ async function main() {
   });
 
   // Two accounts per persona and lane: tests spread over them (per-account login limits).
-  const lanes: Record<string, { multi: Account[]; viewer: Account[]; solo: Account[] }> = {};
+  type LaneAccounts = {
+    multi: Account[];
+    viewer: Account[];
+    solo: Account[];
+    account: Record<string, Account[]>;
+  };
+  const lanes: Record<string, LaneAccounts> = {};
   const invite = (orgId: string, token: string, email: string, roles: string[]) =>
     call("POST", `/api/v1/organizations/${orgId}/invitations/`, {
       token,
       body: { email, role_ids: roles },
     });
   for (const lane of LANES) {
-    const personas = { multi: [] as Account[], viewer: [] as Account[], solo: [] as Account[] };
+    const personas: LaneAccounts = { multi: [], viewer: [], solo: [], account: {} };
     for (const index of [1, 2]) {
       const multi = account(`multi${index}.${lane}`, "Alan Turing");
       const viewer = account(`viewer${index}.${lane}`, "Mary Jackson");
@@ -217,11 +243,25 @@ async function main() {
       await invite(northwind, tokenA, viewer.email, [String(observer.id)]);
       await invite(lakeside, tokenB, solo.email, [rolesB.member!]);
     }
+    for (const test of lane === "proxy" ? [] : ACCOUNT_TESTS) {
+      personas.account[test] = [];
+      for (const attempt of [0, 1]) {
+        const owner = account(`${test}${attempt}.${lane}`, "Katherine Johnson");
+        personas.account[test].push(owner);
+        await invite(lakeside, tokenB, owner.email, [rolesB.member!]);
+      }
+    }
     lanes[lane] = personas;
   }
   await deliver();
   const everyone = (key: "multi" | "viewer" | "solo") => LANES.flatMap((lane) => lanes[lane]![key]);
-  for (const person of [...everyone("multi"), ...everyone("viewer"), ...everyone("solo")]) {
+  const accountOwners = LANES.flatMap((lane) => Object.values(lanes[lane]!.account).flat());
+  for (const person of [
+    ...everyone("multi"),
+    ...everyone("viewer"),
+    ...everyone("solo"),
+    ...accountOwners,
+  ]) {
     await accept(person.email, person);
   }
   // multi also joins Lakeside as a Member, accepting as the existing, signed-in account.

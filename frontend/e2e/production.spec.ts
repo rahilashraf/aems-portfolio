@@ -7,15 +7,16 @@ import { expectAccessible, useTheme } from "./helpers";
 test.beforeEach(() => requireBackend("trusted"));
 
 for (const theme of ["light", "dark"] as const) {
-  test(`the signed-out page has no controls and is accessible (${theme})`, async ({ page }) => {
+  test(`the signed-out page offers only sign-in and is accessible (${theme})`, async ({ page }) => {
     await useTheme(page, theme);
     const response = await page.goto("/signed-out");
     expect(response?.status()).toBe(200);
     await expect(page.getByRole("heading", { level: 1, name: "You're signed out" })).toBeVisible();
-    // Only the skip link: sign-in arrives with FE-2, so nothing pretends to work before then.
+    // The skip link and the way back in (R1b); no form on this page.
     await expect(page.getByRole("button")).toHaveCount(0);
     await expect(page.getByRole("textbox")).toHaveCount(0);
-    await expect(page.getByRole("link")).toHaveCount(1);
+    await expect(page.getByRole("link")).toHaveCount(2);
+    await expect(page.getByRole("link", { name: "Sign in" })).toHaveAttribute("href", "/sign-in");
     await expect(page.locator("html")).toHaveClass(new RegExp(theme));
     await expectAccessible(page, `signed-out ${theme}`);
   });

@@ -2,7 +2,9 @@ import { expect, request, test } from "@playwright/test";
 import { type z } from "zod";
 
 import {
+  authSessionPageSchema,
   csrfResponseSchema,
+  loginResponseSchema,
   myOrganizationPageSchema,
   organizationMembershipSchema,
   organizationSchema,
@@ -36,6 +38,7 @@ test("every consumed endpoint matches the frontend schemas", async () => {
     data: { email: multi.email, password: multi.password },
   });
   expect(login.status()).toBe(200);
+  expectSchema(loginResponseSchema, await login.json(), "POST /auth/login/");
 
   const csrf = await api.get("/api/v1/auth/csrf/");
   expectSchema(csrfResponseSchema, await csrf.json(), "GET /auth/csrf/");
@@ -70,6 +73,15 @@ test("every consumed endpoint matches the frontend schemas", async () => {
     await (await api.get(`/api/v1/organizations/${northwind.id}/me/`, { headers: auth })).json(),
     "GET /organizations/{id}/me/",
   );
+
+  // R1b: the session list (and its pagination envelope, which the OpenAPI document omits).
+  const sessions = await (
+    await api.get("/api/v1/auth/sessions/?page_size=100", { headers: auth })
+  ).json();
+  expectSchema(authSessionPageSchema, sessions, "GET /auth/sessions/ (envelope)");
+  expect(
+    (sessions as { results: { current: boolean }[] }).results.filter((s) => s.current),
+  ).toHaveLength(1);
 
   // Errors are Problem Details: unknown organization, invalid page, page beyond the last.
   for (const path of [
