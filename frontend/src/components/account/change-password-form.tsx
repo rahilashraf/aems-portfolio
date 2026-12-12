@@ -10,6 +10,7 @@ import { z } from "zod";
 import { describeError, type DescribedError } from "@/components/auth/describe-error";
 import { FormMessage } from "@/components/auth/form-message";
 import { PASSWORD_HINT } from "@/components/auth/reset-password-form";
+import { CredentialForm } from "@/components/form/credential-form";
 import { PasswordField } from "@/components/form/password-field";
 import { Button } from "@/components/ui/button";
 import { changePassword } from "@/lib/api/endpoints";
@@ -82,8 +83,7 @@ export function ChangePasswordForm() {
 
   const waiting = countdown.remaining > 0;
   return (
-    <form
-      noValidate
+    <CredentialForm
       onSubmit={onSubmit}
       className="max-w-md space-y-5"
       aria-busy={isSubmitting || undefined}
@@ -125,6 +125,6 @@ export function ChangePasswordForm() {
             ? `Try again in ${formatWait(countdown.remaining)}`
             : "Change password"}
       </Button>
-    </form>
+    </CredentialForm>
   );
 }

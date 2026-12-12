@@ -1,3 +1,5 @@
+import { randomUUID } from "node:crypto";
+
 import { type Browser, type Page } from "@playwright/test";
 
 import {
@@ -120,6 +122,35 @@ test.describe("sign-in", () => {
     await expect(
       page.getByRole("heading", { level: 1, name: "Organization not found" }),
     ).toBeVisible();
+  });
+
+  test("the form cannot be used before hydration, so input is never lost or put in the URL", async ({
+    page,
+  }) => {
+    // Hold the client scripts: the server-rendered form is all there is.
+    let release = () => {};
+    const released = new Promise<void>((resolve) => (release = resolve));
+    await page.route(/\/_next\/static\/chunks\/.+\.js$/, async (route) => {
+      await released;
+      await route.continue();
+    });
+    await page.goto("/sign-in", { waitUntil: "commit" });
+    const email = page.getByLabel("Email");
+    const password = page.getByLabel("Password", { exact: true });
+    await expect(email).toBeDisabled();
+    await expect(password).toBeDisabled();
+    await expect(page.getByRole("button", { name: "Sign in" })).toBeDisabled();
+    expect(await page.locator("form").getAttribute("method")).toBe("post");
+
+    release();
+    await expect(password).toBeEnabled();
+    const unknown = `nobody-${randomUUID()}@example.com`;
+    await email.fill(unknown);
+    await password.fill("not-the-password");
+    await password.press("Enter");
+    await expect(page.getByRole("alert").filter({ hasText: INVALID })).toBeVisible();
+    await expect(email).toHaveValue(unknown);
+    await expect(page).toHaveURL("/sign-in");
   });
 
   test("refuses open redirects after sign-in", async ({ page, accounts }) => {

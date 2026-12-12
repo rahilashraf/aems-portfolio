@@ -114,6 +114,9 @@ enforced in the backend and, where possible, again in the database.
     history at once, held only in memory, and the page sends no Referer.
   - The session list shows only backend-recorded metadata; revoking other sessions requires
     confirmation.
+  - Credential forms (`CredentialForm`) are `method="post"` and keep their controls disabled
+    until hydration: the browser can never submit them natively, which would put the email and
+    password in the URL, and input typed before hydration cannot be silently wiped.
 
 ### Organization and tenant isolation
 

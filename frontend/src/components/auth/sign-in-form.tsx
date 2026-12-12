@@ -8,6 +8,7 @@ import { useState } from "react";
 import { useForm } from "react-hook-form";
 import { z } from "zod";
 
+import { CredentialForm } from "@/components/form/credential-form";
 import { PasswordField } from "@/components/form/password-field";
 import { TextField } from "@/components/form/text-field";
 import { Button } from "@/components/ui/button";
@@ -80,7 +81,7 @@ export function SignInForm({ next }: { next: string }) {
   const busy = isSubmitting || succeeded;
 
   return (
-    <form noValidate onSubmit={onSubmit} className="space-y-5" aria-busy={busy || undefined}>
+    <CredentialForm onSubmit={onSubmit} className="space-y-5" aria-busy={busy || undefined}>
       {failure ? (
         <FormMessage tone="error" title={failure.title} reference={failure.reference}>
           {failure.detail ? <p>{failure.detail}</p> : null}
@@ -120,6 +121,6 @@ export function SignInForm({ next }: { next: string }) {
             ? `Try again in ${formatWait(countdown.remaining)}`
             : "Sign in"}
       </Button>
-    </form>
+    </CredentialForm>
   );
 }

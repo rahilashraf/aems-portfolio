@@ -7,6 +7,7 @@ import { useState } from "react";
 import { useForm } from "react-hook-form";
 import { z } from "zod";
 
+import { CredentialForm } from "@/components/form/credential-form";
 import { TextField } from "@/components/form/text-field";
 import { Button } from "@/components/ui/button";
 import { requestPasswordReset } from "@/lib/api/endpoints";
@@ -74,12 +75,7 @@ export function ForgotPasswordForm() {
 
   const waiting = countdown.remaining > 0;
   return (
-    <form
-      noValidate
-      onSubmit={onSubmit}
-      className="space-y-5"
-      aria-busy={isSubmitting || undefined}
-    >
+    <CredentialForm onSubmit={onSubmit} className="space-y-5" aria-busy={isSubmitting || undefined}>
       {failure ? (
         <FormMessage tone="error" title={failure.title} reference={failure.reference}>
           {failure.detail ? <p>{failure.detail}</p> : null}
@@ -103,6 +99,6 @@ export function ForgotPasswordForm() {
             ? `Try again in ${formatWait(countdown.remaining)}`
             : "Send reset link"}
       </Button>
-    </form>
+    </CredentialForm>
   );
 }

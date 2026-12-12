@@ -500,6 +500,12 @@ back to `/`. The account menu (sidebar and header) gains Change password, Sessio
   - the authentication pages.
   Anything else goes to `/`.
 
+- **No native submission.** Every credential form renders through `CredentialForm`:
+  `method="post"`, `noValidate`, and a `<fieldset>` that stays disabled until hydration. Before
+  this, the server-rendered form could be submitted natively as a GET (credentials in the URL and
+  history), and values typed before hydration were reset by it (seen as WebKit-only E2E failures
+  in CI). The disabled state lasts only until hydration; the app requires JavaScript anyway.
+
 ### Sign-out and session end
 
 - `signOut()` revokes on the server first (`POST /auth/logout/`, which always answers 204, also
