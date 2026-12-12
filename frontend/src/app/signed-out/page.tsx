@@ -1,12 +1,22 @@
+import Link from "next/link";
+
 import { AemsMark } from "@/components/brand/aems-mark";
+import { Button } from "@/components/ui/button";
+import { withNext } from "@/lib/auth/redirect";
 
 export const metadata = { title: "Signed out" };
 
 /**
- * Where every ended or missing session lands. Neutral by design: signing in from the web
- * application arrives with FE-2, so there is no action here yet.
+ * Where every ended or missing session lands. `?next=` (the page the session ended on) is carried
+ * to sign-in, which validates it again; a deliberate sign-out carries none.
  */
-export default function SignedOutPage() {
+export default async function SignedOutPage({
+  searchParams,
+}: {
+  searchParams: Promise<Record<string, string | string[] | undefined>>;
+}) {
+  const { next } = await searchParams;
+  const signIn = withNext("/sign-in", (Array.isArray(next) ? next[0] : next) ?? "/");
   return (
     <main
       id="main"
@@ -19,10 +29,10 @@ export default function SignedOutPage() {
         <p className="text-muted-foreground">
           Your AEMS session has ended, or this browser isn&apos;t signed in.
         </p>
-        <p className="text-sm text-muted-foreground">
-          Signing in from the web application will be available in a later release.
-        </p>
       </div>
+      <Button asChild>
+        <Link href={signIn}>Sign in</Link>
+      </Button>
     </main>
   );
 }
