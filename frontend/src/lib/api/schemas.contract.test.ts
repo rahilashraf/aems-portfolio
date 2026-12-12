@@ -168,6 +168,11 @@ const CONTRACTS: [string, z.ZodType][] = [
   ["MyOrganization", schemas.myOrganizationSchema],
   ["MyRole", schemas.myRoleSchema],
   ["OrganizationMembership", schemas.organizationMembershipSchema],
+  // R1b: authentication and account management.
+  ["LoginResponse", schemas.loginResponseSchema],
+  ["Detail", schemas.detailSchema],
+  ["AuthSession", schemas.authSessionSchema],
+  ["RevokedCount", schemas.revokedCountSchema],
 ];
 
 describe("frontend schemas match the backend OpenAPI contract", () => {
@@ -184,12 +189,22 @@ describe("frontend schemas match the backend OpenAPI contract", () => {
       ["/api/v1/organizations/{org_id}/", "get", "Organization"],
       ["/api/v1/organizations/{org_id}/me/", "get", "OrganizationMembership"],
     ];
-    for (const [path, method, component] of consumed) {
+    const consumedR1b: [string, string, string, string][] = [
+      ["/api/v1/auth/login/", "post", "LoginResponse", "200"],
+      ["/api/v1/auth/password/change/", "post", "TokenResponse", "200"],
+      ["/api/v1/auth/password/reset/", "post", "Detail", "202"],
+      ["/api/v1/auth/sessions/", "get", "AuthSession", "200"],
+      ["/api/v1/auth/sessions/revoke-others/", "post", "RevokedCount", "200"],
+    ];
+    for (const [path, method, component, status] of [
+      ...consumed.map(([p, m, c]) => [p, m, c, "200"] as [string, string, string, string]),
+      ...consumedR1b,
+    ]) {
       const operation = openapi.paths[path]?.[method] as
         | { responses: Record<string, { content?: Record<string, { schema: JsonSchema }> }> }
         | undefined;
       expect(operation, `${method.toUpperCase()} ${path}`).toBeDefined();
-      const schema = operation?.responses["200"]?.content?.["application/json"]?.schema;
+      const schema = operation?.responses[status]?.content?.["application/json"]?.schema;
       expect(schema?.$ref, `${method.toUpperCase()} ${path}`).toBe(
         `#/components/schemas/${component}`,
       );
@@ -210,6 +225,38 @@ describe("frontend schemas match the backend OpenAPI contract", () => {
     expect(Object.keys(refresh.responses["401"]?.content ?? {})).toEqual([
       "application/problem+json",
     ]);
+  });
+
+  it("R1b: request bodies and empty responses match what the frontend sends and expects", () => {
+    const body = (path: string) => {
+      const operation = openapi.paths[path]?.post as {
+        requestBody?: { content: Record<string, { schema: JsonSchema }> };
+      };
+      const schema = operation.requestBody?.content["application/json"]?.schema;
+      return schema ? resolve(schema) : null;
+    };
+    expect(body("/api/v1/auth/login/")?.required?.sort()).toEqual(["email", "password"]);
+    expect(body("/api/v1/auth/password/change/")?.required?.sort()).toEqual([
+      "current_password",
+      "new_password",
+    ]);
+    expect(body("/api/v1/auth/password/reset/")?.required).toEqual(["email"]);
+    expect(body("/api/v1/auth/password/reset/confirm/")?.required?.sort()).toEqual([
+      "new_password",
+      "token",
+      "uid",
+    ]);
+    const responses = (path: string, method: string) =>
+      (openapi.paths[path]?.[method] as { responses: Record<string, unknown> }).responses;
+    expect(Object.keys(responses("/api/v1/auth/password/reset/confirm/", "post"))).toContain("204");
+    expect(Object.keys(responses("/api/v1/auth/logout/", "post"))).toContain("204");
+    // Logout authenticates with the refresh cookie and the CSRF header, like refresh.
+    const logout = openapi.paths["/api/v1/auth/logout/"]?.post as {
+      parameters: { in: string; name: string }[];
+    };
+    expect(logout.parameters.map((parameter) => `${parameter.in}:${parameter.name}`)).toEqual(
+      expect.arrayContaining(["header:X-CSRFToken", "cookie:aems_refresh"]),
+    );
   });
 
   it("detects a deliberate contract mismatch", () => {

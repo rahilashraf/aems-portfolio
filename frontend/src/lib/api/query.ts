@@ -8,6 +8,7 @@ export const queryKeys = {
   organizations: (page: number, pageSize: number) => ["organizations", { page, pageSize }] as const,
   organization: (id: string) => ["organization", id] as const,
   organizationMembership: (id: string) => ["organization", id, "me"] as const,
+  sessions: () => ["me", "sessions"] as const,
 };
 
 export const MAX_QUERY_RETRIES = 2;

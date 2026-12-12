@@ -1,0 +1,126 @@
+"use client";
+
+import { zodResolver } from "@hookform/resolvers/zod";
+import { Loader2 } from "lucide-react";
+import Link from "next/link";
+import { useRouter } from "next/navigation";
+import { useState } from "react";
+import { useForm } from "react-hook-form";
+import { z } from "zod";
+
+import { CredentialForm } from "@/components/form/credential-form";
+import { PasswordField } from "@/components/form/password-field";
+import { TextField } from "@/components/form/text-field";
+import { Button } from "@/components/ui/button";
+import { login } from "@/lib/api/endpoints";
+import { ApiError } from "@/lib/api/errors";
+import { splitFieldErrors } from "@/lib/api/form-errors";
+import { formatWait, useRetryCountdown } from "@/lib/hooks/use-retry-countdown";
+
+import { describeError, type DescribedError } from "./describe-error";
+import { FormMessage } from "./form-message";
+
+const schema = z.object({
+  email: z
+    .string()
+    .trim()
+    .min(1, "Enter your email address.")
+    .max(254, "Enter a valid email address.")
+    .pipe(z.email("Enter a valid email address.")),
+  password: z.string().min(1, "Enter your password.").max(4096, "This password is too long."),
+});
+type Values = z.input<typeof schema>;
+
+/** Unknown accounts, wrong passwords and inactive accounts are indistinguishable (backend 401). */
+export const INVALID_CREDENTIALS_MESSAGE = "The email address or password is incorrect.";
+
+/**
+ * Sign-in (R1b). On success Django sets the HttpOnly refresh cookie; the response's access token
+ * is deliberately not kept, and the signed-in pages restore the session from the cookie. `next`
+ * has already been validated by `safeNextPath`.
+ */
+export function SignInForm({ next }: { next: string }) {
+  const router = useRouter();
+  const [failure, setFailure] = useState<DescribedError | null>(null);
+  const [succeeded, setSucceeded] = useState(false);
+  const countdown = useRetryCountdown();
+  const form = useForm<Values>({
+    resolver: zodResolver(schema),
+    defaultValues: { email: "", password: "" },
+  });
+  const { isSubmitting } = form.formState;
+
+  const onSubmit = form.handleSubmit(async (values) => {
+    setFailure(null);
+    try {
+      await login({ email: values.email.trim(), password: values.password });
+      setSucceeded(true);
+      router.replace(next);
+    } catch (error) {
+      // Never keep a password that did not work in the form.
+      form.resetField("password");
+      if (error instanceof ApiError && error.status === 401) {
+        setFailure({ title: INVALID_CREDENTIALS_MESSAGE, detail: "", reference: null });
+      } else if (error instanceof ApiError && error.status === 400 && error.fieldErrors.length) {
+        const { byField, other } = splitFieldErrors(error.fieldErrors, ["email", "password"]);
+        for (const [name, message] of Object.entries(byField)) {
+          form.setError(name as keyof Values, { message: message as string });
+        }
+        if (other.length) setFailure({ title: other.join(" "), detail: "", reference: null });
+      } else {
+        if (error instanceof ApiError && error.status === 429) {
+          countdown.start(error.retryAfter ?? 0);
+        }
+        setFailure(describeError(error));
+      }
+      form.setFocus(form.getValues("email") ? "password" : "email");
+    }
+  });
+
+  const waiting = countdown.remaining > 0;
+  const busy = isSubmitting || succeeded;
+
+  return (
+    <CredentialForm onSubmit={onSubmit} className="space-y-5" aria-busy={busy || undefined}>
+      {failure ? (
+        <FormMessage tone="error" title={failure.title} reference={failure.reference}>
+          {failure.detail ? <p>{failure.detail}</p> : null}
+        </FormMessage>
+      ) : null}
+      <TextField
+        control={form.control}
+        name="email"
+        label="Email"
+        type="email"
+        inputMode="email"
+        autoComplete="username"
+        autoCapitalize="none"
+        spellCheck={false}
+      />
+      <div className="space-y-2">
+        <PasswordField
+          control={form.control}
+          name="password"
+          label="Password"
+          autoComplete="current-password"
+        />
+        <p className="text-sm">
+          <Link
+            href="/forgot-password"
+            className="font-medium text-primary underline-offset-4 hover:underline"
+          >
+            Forgot your password?
+          </Link>
+        </p>
+      </div>
+      <Button type="submit" className="w-full" disabled={busy || waiting}>
+        {busy ? <Loader2 className="animate-spin" aria-hidden="true" /> : null}
+        {busy
+          ? "Signing in…"
+          : waiting
+            ? `Try again in ${formatWait(countdown.remaining)}`
+            : "Sign in"}
+      </Button>
+    </CredentialForm>
+  );
+}

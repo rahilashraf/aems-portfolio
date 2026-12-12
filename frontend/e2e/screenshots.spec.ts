@@ -37,6 +37,20 @@ for (const theme of ["light", "dark"] as const) {
     await expect(page.getByRole("heading", { level: 1 })).toBeVisible();
     await capture(page, "signed-out", theme, device);
 
+    // R1b: the public authentication pages.
+    await page.getByRole("link", { name: "Sign in" }).click();
+    await expect(page.getByRole("heading", { level: 1, name: "Sign in to AEMS" })).toBeVisible();
+    await capture(page, "sign-in", theme, device);
+    await page.getByRole("button", { name: "Sign in" }).click();
+    await expect(page.getByText("Enter your email address.")).toBeVisible();
+    await capture(page, "sign-in-validation", theme, device);
+    await page.goto("/forgot-password");
+    await expect(page.getByRole("heading", { level: 1 })).toBeVisible();
+    await capture(page, "forgot-password", theme, device);
+    await page.goto("/reset-password#uid=MQ&token=screenshot-only");
+    await expect(page.getByLabel("New password", { exact: true })).toBeVisible();
+    await capture(page, "reset-password", theme, device);
+
     // The overview as the Owner of Northwind Academy.
     await signIn(page, seed().accounts.ownerA);
     await page.goto(`/o/${seed().organizations.northwind.id}`);
@@ -54,6 +68,26 @@ for (const theme of ["light", "dark"] as const) {
     await page.goto("/organizations");
     await expect(page.getByRole("navigation", { name: "Pagination" })).toBeVisible();
     await capture(page, "organizations", theme, device, true);
+
+    // R1b: the account menu and the account pages.
+    await page
+      .getByRole("button", { name: /Account menu$/ })
+      .filter({ visible: true })
+      .first()
+      .click();
+    await expect(page.getByRole("menuitem", { name: "Sign out" })).toBeVisible();
+    await capture(page, "account-menu", theme, device);
+    await page.keyboard.press("Escape");
+    await page.goto("/account/password");
+    await expect(page.getByLabel("Current password", { exact: true })).toBeVisible();
+    await capture(page, "account-password", theme, device, true);
+    await page.goto("/account/sessions");
+    await expect(page.getByRole("list", { name: "Active sessions" })).toBeVisible();
+    await capture(page, "account-sessions", theme, device, true);
+    await page.getByRole("button", { name: "Sign out other sessions" }).click();
+    await expect(page.getByRole("alertdialog")).toBeVisible();
+    await capture(page, "account-sessions-confirm", theme, device);
+    await page.getByRole("button", { name: "Cancel" }).click();
   });
 
   for (const target of [

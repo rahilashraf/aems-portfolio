@@ -8,7 +8,7 @@ security-relevant background commands, and the known limitations.
 
 > **Status.** Phase 1 (backend foundation) has been implemented and reviewed in eight batches. The
 > Phase 1 frontend (FE-1A shell, FE-1B API integration and session foundation) connects to it
-> through a same-origin proxy; sign-in UI arrives with R1 (formerly FE-2). Security requirements
+> through a same-origin proxy; R1b adds the sign-in, sign-out, password and session pages. Security requirements
 > for the redesigned product (question banks, exams, scans, results) are in
 > [docs/redesign/security-and-tenancy.md](docs/redesign/security-and-tenancy.md).
 > AEMS has **not** been deployed, penetration-tested by a third party or certified against any
@@ -102,6 +102,21 @@ enforced in the backend and, where possible, again in the database.
   - Injected inline scripts and event handlers are blocked (E2E-verified).
 - **Headers.** `nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy`, `Permissions-Policy`, COOP
   and CORP `same-origin`; HSTS in production; every page `noindex`.
+- **Account pages (R1b, ADR-0020 part 3).**
+  - Sign-in posts JSON and never keeps the returned access token: the session is restored from the
+    HttpOnly cookie as on any page load.
+  - One generic message for every failed sign-in; reset requests always show the API's single
+    202 text (no account enumeration).
+  - `?next=` is followed only for same-origin application paths (open redirects refused).
+  - Sign-out revokes on the server (refresh cookie + CSRF) before any tab drops its state;
+    failure keeps the user signed in and says so.
+  - The reset `uid` and token are read from the URL fragment, removed from the address bar and
+    history at once, held only in memory, and the page sends no Referer.
+  - The session list shows only backend-recorded metadata; revoking other sessions requires
+    confirmation.
+  - Credential forms (`CredentialForm`) are `method="post"` and keep their controls disabled
+    until hydration: the browser can never submit them natively, which would put the email and
+    password in the URL, and input typed before hydration cannot be silently wiped.
 
 ### Organization and tenant isolation
 
@@ -403,4 +418,6 @@ These are deliberate Phase 1 scope limits or residual risks, not open defects:
 | Browsers without Web Locks | Refreshes are then serialised only within a tab; two tabs refreshing at the same moment make the backend revoke the session (the user is signed out, nothing is exposed). |
 | Client-side route protection | Pages are protected in the browser because access tokens never reach the server render; the API authorises every request. |
 | `style-src 'unsafe-inline'` | Approved CSP trade-off for UI-library inline styles; scripts remain nonce-only. |
-| No sign-in UI yet | R1 (formerly FE-2) adds sign-in, sign-out and password management; FE-1B ships the session foundation only. |
+| Password feedback is generic | The API masks messages on password fields by design, so the UI cannot say which rule a rejected password broke; it lists the rules in plain language. |
+| Password change racing another tab's refresh | If another tab of the same browser rotates the old refresh cookie while a password change is in flight, the backend may reject it and every tab of that browser signs out (fails safe; nothing is exposed). |
+| Last-organization hint across users | The hint is cleared on deliberate sign-out. After an expired session, a different user signing in on the same browser may first see the organization not-found view (the API denies access; the hint is then cleared). |
