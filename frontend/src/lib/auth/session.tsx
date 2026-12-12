@@ -15,11 +15,13 @@ import {
 import { getCurrentUser } from "@/lib/api/endpoints";
 import { setAuthBridge } from "@/lib/api/http";
 import { createQueryClient, queryKeys } from "@/lib/api/query";
-import { type User } from "@/lib/api/schemas";
+import { type TokenResponse, type User } from "@/lib/api/schemas";
+import { forgetOrganization } from "@/lib/org/last-organization";
 
+import { logout } from "./logout";
 import { rotateRefreshToken } from "./refresh";
 import { createRefreshCoordinator, type RefreshCoordinator } from "./refresh-coordinator";
-import { openSessionChannel, type SessionChannel } from "./session-channel";
+import { openSessionChannel, type SessionChannel, type SessionEndReason } from "./session-channel";
 import { RENEW_BEFORE_EXPIRY_MS, tokenStore } from "./token-store";
 
 /**
@@ -41,16 +43,36 @@ import { RENEW_BEFORE_EXPIRY_MS, tokenStore } from "./token-store";
  * a session ends can never restore a token, the authenticated state or cached data, and a new
  * session never accepts a result that belongs to the previous one. An ended session makes no
  * further refresh requests until a new bootstrap.
+ *
+ * Sign-out (R1b): the server revokes the session first (`POST /auth/logout/`); only then is the
+ * tab's state dropped and the other tabs told. If the server cannot be reached the user stays
+ * signed in and is told so, rather than leaving a live session behind a signed-out screen.
+ *
+ * `reason` on the unauthenticated state: "signed-out" (deliberate, here or in another tab),
+ * "expired" (ended, revoked or rejected) or "missing" (no session when the page loaded). The gate
+ * offers to return to the current page only when the user did not sign out deliberately.
  */
+export type UnauthenticatedReason = SessionEndReason | "missing";
+
 export type SessionState =
   | { status: "bootstrapping" }
   | { status: "authenticated"; user: User }
-  | { status: "unauthenticated" }
+  | { status: "unauthenticated"; reason: UnauthenticatedReason }
   | { status: "error"; error: unknown };
 
 export { RENEW_BEFORE_EXPIRY_MS };
 
-interface SessionContextValue {
+export interface SessionActions {
+  /** Revoke the session on the server, then end it in every tab. Throws if the server failed. */
+  signOut: () => Promise<void>;
+  /**
+   * Adopt a token the API issued for a new session of this browser (password change: the backend
+   * revokes every session and returns a fresh token and refresh cookie for the caller).
+   */
+  adoptToken: (token: TokenResponse) => void;
+}
+
+interface SessionContextValue extends SessionActions {
   state: SessionState;
   /** Retry after a bootstrap error. */
   retry: () => void;
@@ -80,6 +102,8 @@ export function SessionProvider({
   const channel = useRef<SessionChannel | null>(null);
   /** True from session end until the next bootstrap: no refresh may revive the session. */
   const ended = useRef(false);
+  /** True until the first refresh of a bootstrap settles. */
+  const bootstrapping = useRef(true);
 
   const clearTimer = useCallback(() => {
     if (timer.current) clearTimeout(timer.current);
@@ -87,20 +111,26 @@ export function SessionProvider({
   }, []);
 
   /** Drop everything this tab knows about the session and close its generation. */
-  const drop = useCallback(() => {
-    ended.current = true;
-    clearTimer();
-    tokenStore.invalidate();
-    // Abort in-flight queries before removing them, so no late response is stored or shown.
-    void queryClient.cancelQueries();
-    queryClient.clear();
-    setState({ status: "unauthenticated" });
-  }, [clearTimer, queryClient]);
+  const drop = useCallback(
+    (reason: UnauthenticatedReason = "expired") => {
+      ended.current = true;
+      clearTimer();
+      tokenStore.invalidate();
+      // Abort in-flight queries before removing them, so no late response is stored or shown.
+      void queryClient.cancelQueries();
+      queryClient.clear();
+      setState({ status: "unauthenticated", reason });
+    },
+    [clearTimer, queryClient],
+  );
 
-  const end = useCallback(() => {
-    drop();
-    channel.current?.announceEnded();
-  }, [drop]);
+  const end = useCallback(
+    (reason: SessionEndReason = "expired") => {
+      drop(reason);
+      channel.current?.announceEnded(reason);
+    },
+    [drop],
+  );
 
   // The renewal timer calls the latest `refresh` through this ref.
   const refreshRef = useRef<(() => Promise<string | null>) | null>(null);
@@ -130,17 +160,39 @@ export function SessionProvider({
     // (The rotated refresh cookie stays valid; only this access token is discarded.)
     if (tokenStore.epoch() !== epoch) return null;
     if (!result) {
-      end();
+      // No session when the page loaded, or it ended under us. Other tabs are told either way.
+      if (bootstrapping.current) {
+        drop("missing");
+        channel.current?.announceEnded("expired");
+      } else {
+        end();
+      }
       return null;
     }
     const token = tokenStore.set(result.access_token, result.expires_in);
     scheduleRenewal(token.renewAt);
     return token.value;
-  }, [end, scheduleRenewal]);
+  }, [drop, end, scheduleRenewal]);
 
   useEffect(() => {
     refreshRef.current = refresh;
   }, [refresh]);
+
+  const adoptToken = useCallback(
+    (response: TokenResponse) => {
+      if (ended.current) return;
+      const token = tokenStore.set(response.access_token, response.expires_in);
+      scheduleRenewal(token.renewAt);
+    },
+    [scheduleRenewal],
+  );
+
+  const signOut = useCallback(async () => {
+    await logout();
+    // The browser no longer holds a session: forget this browser's organization hint too.
+    forgetOrganization();
+    end("signed-out");
+  }, [end]);
 
   // The API client reaches the session only through this bridge.
   useEffect(() => {
@@ -151,7 +203,7 @@ export function SessionProvider({
         return token && token.expiresAt > Date.now() ? token.value : null;
       },
       refresh,
-      sessionRejected: end,
+      sessionRejected: () => end(),
     });
     return () => setAuthBridge(null);
   }, [refresh, end]);
@@ -160,7 +212,7 @@ export function SessionProvider({
   useEffect(() => {
     const opened = openSessionChannel();
     channel.current = opened;
-    const unsubscribe = opened.onEnded(drop);
+    const unsubscribe = opened.onEnded((reason) => drop(reason));
     const onVisible = () => {
       if (document.visibilityState !== "visible") return;
       const token = tokenStore.get();
@@ -185,11 +237,14 @@ export function SessionProvider({
   // user. Every step is discarded if the generation ends meanwhile (session end, unmount or retry).
   useEffect(() => {
     ended.current = false;
+    bootstrapping.current = true;
     const epoch = tokenStore.invalidate();
     const stale = () => tokenStore.epoch() !== epoch;
     void (async () => {
       try {
-        const token = await refresh();
+        const token = await refresh().finally(() => {
+          if (!stale()) bootstrapping.current = false;
+        });
         if (!token || stale()) return;
         const user = await getCurrentUser();
         if (stale()) return;
@@ -217,8 +272,10 @@ export function SessionProvider({
         setState({ status: "bootstrapping" });
         setAttempt((count) => count + 1);
       },
+      signOut,
+      adoptToken,
     }),
-    [state],
+    [state, signOut, adoptToken],
   );
 
   return (
@@ -232,6 +289,14 @@ export function useSession(): SessionContextValue {
   const context = useContext(SessionContext);
   if (!context) throw new Error("useSession must be used within a SessionProvider.");
   return context;
+}
+
+/**
+ * Sign-out and token adoption, or null outside a SessionProvider (the development previews render
+ * the shell without a session).
+ */
+export function useSessionActions(): SessionActions | null {
+  return useContext(SessionContext);
 }
 
 /** The signed-in user; only valid below SessionGate. */

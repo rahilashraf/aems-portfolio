@@ -2,10 +2,11 @@ import { QueryClient, useQuery } from "@tanstack/react-query";
 import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { http, HttpResponse } from "msw";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { useEffect } from "react";
 import { z } from "zod";
 
-import { SessionGate } from "@/components/session/session-gate";
+import { SessionGate, signedOutDestination } from "@/components/session/session-gate";
 import { apiRequest } from "@/lib/api/http";
 import { problem, refreshHandler, setCsrfCookie, setupApiServer } from "@/test/api";
 import { USER } from "@/test/fixtures";
@@ -140,7 +141,7 @@ describe("SessionProvider and SessionGate", () => {
     await waitFor(() => expect(router.replace).toHaveBeenCalledWith("/signed-out"));
     expect(tokenStore.get()).toBeNull();
     expect(queryClient.getQueryCache().getAll()).toHaveLength(0);
-    await waitFor(() => expect(broadcast).toEqual([{ type: "session-ended" }]));
+    await waitFor(() => expect(broadcast).toEqual([{ type: "session-ended", reason: "expired" }]));
     otherTab.close();
   });
 
@@ -200,6 +201,72 @@ describe("SessionProvider and SessionGate", () => {
       window.dispatchEvent(new Event("pagehide"));
     });
     expect(tokenStore.get()).toBeNull();
+  });
+});
+
+describe("R1b: sign-out reasons, destinations and token adoption", () => {
+  afterEach(() => window.history.replaceState(null, "", "/"));
+
+  it("carries the page to return to when there is no session on a deep page", async () => {
+    window.history.replaceState(null, "", "/o/abc/members?page=2");
+    const otherTab = new BroadcastChannel(SESSION_CHANNEL);
+    const broadcast: unknown[] = [];
+    otherTab.onmessage = (event) => broadcast.push(event.data);
+    server.use(
+      http.post("/api/v1/auth/token/refresh/", () => problem(401, "authentication_failed")),
+    );
+    renderSession();
+    await waitFor(() =>
+      expect(router.replace).toHaveBeenCalledWith(
+        "/signed-out?next=%2Fo%2Fabc%2Fmembers%3Fpage%3D2",
+      ),
+    );
+    await waitFor(() => expect(broadcast).toEqual([{ type: "session-ended", reason: "expired" }]));
+    otherTab.close();
+  });
+
+  it("does not offer to return after a deliberate sign-out in another tab", async () => {
+    window.history.replaceState(null, "", "/o/abc");
+    server.use(refreshHandler(["access-1"]).handler, meHandler);
+    renderSession();
+    await screen.findByText("Signed in as Ada Lovelace");
+    const otherTab = new BroadcastChannel(SESSION_CHANNEL);
+    otherTab.postMessage({ type: "session-ended", reason: "signed-out" });
+    await waitFor(() => expect(router.replace).toHaveBeenCalledWith("/signed-out"));
+    otherTab.close();
+  });
+
+  it("signedOutDestination never carries the sign-in or API pages", () => {
+    expect(signedOutDestination("signed-out", "/o/abc")).toBe("/signed-out");
+    expect(signedOutDestination("expired", "/o/abc")).toBe("/signed-out?next=%2Fo%2Fabc");
+    expect(signedOutDestination("missing", "/")).toBe("/signed-out");
+    expect(signedOutDestination("missing", "//evil.example")).toBe("/signed-out");
+  });
+
+  it("adopts a token for the live session only", async () => {
+    server.use(refreshHandler(["access-1"]).handler, meHandler);
+    const captured: { current: ReturnType<typeof useSession> | null } = { current: null };
+    function Capture() {
+      const session = useSession();
+      useEffect(() => {
+        captured.current = session;
+      });
+      return null;
+    }
+    render(
+      <SessionProvider>
+        <Capture />
+      </SessionProvider>,
+    );
+    await waitFor(() => expect(captured.current?.state.status).toBe("authenticated"));
+    act(() => captured.current!.adoptToken({ access_token: "access-new", expires_in: 600 }));
+    expect(tokenStore.get()?.value).toBe("access-new");
+    const otherTab = new BroadcastChannel(SESSION_CHANNEL);
+    otherTab.postMessage({ type: "session-ended" });
+    await waitFor(() => expect(captured.current?.state.status).toBe("unauthenticated"));
+    act(() => captured.current!.adoptToken({ access_token: "access-late", expires_in: 600 }));
+    expect(tokenStore.get()).toBeNull();
+    otherTab.close();
   });
 });
 

@@ -13,7 +13,7 @@ describe("session channel", () => {
     const unsubscribe = tabB.onEnded(listener);
     tabA.announceEnded();
     await vi.waitFor(() => expect(listener).toHaveBeenCalledTimes(1));
-    expect(messages).toEqual([{ type: "session-ended" }]);
+    expect(messages).toEqual([{ type: "session-ended", reason: "expired" }]);
     unsubscribe();
     tabA.announceEnded();
     await new Promise((resolve) => setTimeout(resolve, 20));

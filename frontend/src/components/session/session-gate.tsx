@@ -6,9 +6,19 @@ import { useEffect, type ReactNode } from "react";
 import { ErrorState } from "@/components/feedback/error-state";
 import { SessionSplash } from "@/components/feedback/session-splash";
 import { errorReference } from "@/lib/api/errors";
-import { useSession } from "@/lib/auth/session";
+import { withNext } from "@/lib/auth/redirect";
+import { useSession, type UnauthenticatedReason } from "@/lib/auth/session";
 
 export const SIGNED_OUT_PATH = "/signed-out";
+
+/**
+ * Where an unauthenticated tab goes: /signed-out, carrying the page it was on (`?next=`) so that
+ * signing in returns there, unless the user signed out deliberately. The path is validated again
+ * wherever it is read (`safeNextPath`).
+ */
+export function signedOutDestination(reason: UnauthenticatedReason, currentPath: string): string {
+  return reason === "signed-out" ? SIGNED_OUT_PATH : withNext(SIGNED_OUT_PATH, currentPath);
+}
 
 /**
  * Renders its children only for an authenticated session. While the session is restored it shows
@@ -17,10 +27,13 @@ export const SIGNED_OUT_PATH = "/signed-out";
 export function SessionGate({ children }: { children: ReactNode }) {
   const { state, retry } = useSession();
   const router = useRouter();
+  const reason = state.status === "unauthenticated" ? state.reason : null;
 
   useEffect(() => {
-    if (state.status === "unauthenticated") router.replace(SIGNED_OUT_PATH);
-  }, [state.status, router]);
+    if (!reason) return;
+    const { pathname, search } = window.location;
+    router.replace(signedOutDestination(reason, `${pathname}${search}`));
+  }, [reason, router]);
 
   if (state.status === "authenticated") return children;
   if (state.status === "error") {
