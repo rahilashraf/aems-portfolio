@@ -38,6 +38,13 @@ class LoginResponseSerializer(TokenResponseSerializer):
 
 class CsrfResponseSerializer(serializers.Serializer[Any]):
     detail = serializers.CharField()
+    csrf_token = serializers.CharField(
+        help_text=(
+            "Masked CSRF token for the `X-CSRFToken` header (Django `get_token()`), valid with "
+            "the `csrftoken` cookie set by this response. Not a credential: it only proves "
+            "same-origin intent alongside that cookie."
+        )
+    )
 
 
 class PasswordChangeSerializer(serializers.Serializer[Any]):
