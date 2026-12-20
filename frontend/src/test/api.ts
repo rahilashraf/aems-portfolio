@@ -57,6 +57,23 @@ export function refreshHandler(tokens: string[] = ["access-1"], expiresIn = 600)
   return { handler, calls };
 }
 
+/** A masked token as `GET /auth/csrf/` returns it (Django `get_token()`: 64 alphanumerics). */
+export function csrfToken(seed: string): string {
+  return seed
+    .replace(/[^A-Za-z0-9]/g, "")
+    .padEnd(64, "0")
+    .slice(0, 64);
+}
+
+/** `GET /auth/csrf/`: the browser stores the cookie; the body carries the masked token. */
+export function csrfBootstrapResponse(token: string, cookie: string | null = "cookie-secret") {
+  if (cookie) setCsrfCookie(cookie);
+  return HttpResponse.json(
+    { detail: "CSRF cookie set.", csrf_token: token },
+    { headers: { "cache-control": "max-age=0, no-cache, no-store, must-revalidate, private" } },
+  );
+}
+
 export function setCsrfCookie(value = "csrf-cookie-value") {
   document.cookie = `csrftoken=${value}; path=/`;
 }

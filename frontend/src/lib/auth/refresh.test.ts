@@ -2,7 +2,14 @@ import { http, HttpResponse } from "msw";
 import { describe, expect, it } from "vitest";
 
 import { ApiContractError, ApiError, NetworkError } from "@/lib/api/errors";
-import { problem, refreshHandler, setCsrfCookie, setupApiServer } from "@/test/api";
+import {
+  csrfBootstrapResponse,
+  csrfToken,
+  problem,
+  refreshHandler,
+  setCsrfCookie,
+  setupApiServer,
+} from "@/test/api";
 
 import { rotateRefreshToken } from "./refresh";
 
@@ -31,14 +38,11 @@ describe("rotateRefreshToken", () => {
   it("obtains the CSRF cookie first when it is missing", async () => {
     const { handler, calls } = refreshHandler(["a"]);
     server.use(
-      http.get("/api/v1/auth/csrf/", () => {
-        setCsrfCookie("fresh");
-        return HttpResponse.json({ detail: "CSRF cookie set." });
-      }),
+      http.get("/api/v1/auth/csrf/", () => csrfBootstrapResponse(csrfToken("fresh"))),
       handler,
     );
     await rotateRefreshToken();
-    expect(calls.csrf).toEqual(["fresh"]);
+    expect(calls.csrf).toEqual([csrfToken("fresh")]);
   });
 
   it("resolves null when the session has ended (401)", async () => {

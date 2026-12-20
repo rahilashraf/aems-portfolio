@@ -35,7 +35,11 @@ export const tokenResponseSchema = z.object({
   expires_in: z.number().int().positive(),
 });
 
-export const csrfResponseSchema = z.object({ detail: z.string() });
+/** `GET /auth/csrf/`: Django's masked CSRF token (64 alphanumerics) for the X-CSRFToken header. */
+export const csrfResponseSchema = z.object({
+  detail: z.string(),
+  csrf_token: z.string().regex(/^[A-Za-z0-9]{64}$/),
+});
 
 export const userSchema = z.object({
   id: uuid,

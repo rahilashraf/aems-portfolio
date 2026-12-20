@@ -42,9 +42,13 @@ test("every consumed endpoint matches the frontend schemas", async () => {
 
   const csrf = await api.get("/api/v1/auth/csrf/");
   expectSchema(csrfResponseSchema, await csrf.json(), "GET /auth/csrf/");
-  const csrfToken = (await api.storageState()).cookies.find(
+  expect(csrf.headers()["cache-control"]).toContain("no-store");
+  // The returned (masked) token is what the client sends; it is valid with the cookie.
+  const csrfToken = ((await csrf.json()) as { csrf_token: string }).csrf_token;
+  const csrfCookie = (await api.storageState()).cookies.find(
     (cookie) => cookie.name === "csrftoken",
   )!.value;
+  expect(csrfToken).not.toBe(csrfCookie);
 
   const refresh = await api.post("/api/v1/auth/token/refresh/", {
     headers: { Origin: TRUSTED_FRONTEND, "X-CSRFToken": csrfToken },
