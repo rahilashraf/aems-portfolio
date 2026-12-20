@@ -494,11 +494,19 @@ back to `/`. The account menu (sidebar and header) gains Change password, Sessio
 - A 429 disables submission for `Retry-After` seconds, with a countdown on the button.
 - `next` is followed only through `safeNextPath`. It accepts a same-origin, rooted path. It refuses:
   - a scheme or host;
-  - `//` and backslashes;
-  - control characters;
+  - `//` and backslashes, also percent-encoded (`%5c`, `%2f` in the path);
+  - dot segments (`.`, `..`), also percent-encoded (`%2e`), and empty segments;
+  - control characters, also percent-encoded;
   - `/api/`;
   - the authentication pages.
-  Anything else goes to `/`.
+  Anything else goes to `/`. The input is checked before and after URL normalisation, and the
+  sign-in form checks the result once more against the live origin before navigating
+  (`sameOriginDestination`).
+  - **Correction (security review):** the first version checked only the raw input for `//`.
+    WHATWG normalisation turns `/.//evil.test`, `/%2e//evil.test` or `/..//evil.test` into the
+    protocol-relative `//evil.test`, which the browser followed to another origin after a
+    successful sign-in. Dot segments never occur in application links, so they are now refused
+    outright, and the normalised result is validated again.
 
 - **No native submission.** Every credential form renders through `CredentialForm`:
   `method="post"`, `noValidate`, and a `<fieldset>` that stays disabled until hydration. Before
@@ -517,11 +525,44 @@ back to `/`. The account menu (sidebar and header) gains Change password, Sessio
 - An unauthenticated tab goes to `/signed-out?next=<current path>`, so signing in returns there.
   A deliberate sign-out, in this tab or another, goes to plain `/signed-out`.
 
+### Cross-tab identity
+
+All tabs share the browser's one HttpOnly refresh cookie. If user Y signs in in tab B while tab A
+shows user X, tab A's next rotation sends Y's cookie and receives a token for Y. The first
+version adopted it, so tab A silently became Y with X's page and cached data still on screen.
+
+- Each tab's session is bound to the user its bootstrap loaded (`/auth/me/`).
+- Every later rotation is verified with the server before its token is adopted: `GET /auth/me/`
+  with exactly that token (`getTokenUser`, `apiRequest({bearer})`). This is the API's own
+  answer, not a claim decoded in the browser. Rotation and verification are one single-flight
+  operation per tab and generation.
+- On a different user, the token is discarded. The tab drops X's token, every cached query and
+  the last-organization hint, and goes to plain `/signed-out` (reason `switched`, no `next`,
+  since that page was X's). Nothing is announced to other tabs and nothing is revoked, so Y's
+  session in tab B continues. Signing in again is explicit.
+- If the verification fails with a 401, the session ends as for any rejected token. A network
+  or server failure adopts nothing and leaves the tab as it was; the caller sees the error.
+- Sign-in runs under the `aems-refresh` Web Lock. A rotation of the previous session that another
+  tab started earlier can then never complete after the sign-in and put the old cookie back.
+- No protocol change: the same endpoints, cookies and CSRF handling as before, and no token,
+  user id or credential in storage or cross-tab messages.
+- Sign-out in a tab that has not yet noticed the switch revokes whichever session the cookie
+  holds (Y's) and ends every tab. This fails safe: no tab adopts an identity, and the user signs
+  in again.
+
 ### Password reset
 
 - The link's `uid` and `token` are read from the fragment after hydration (also on `hashchange`),
   validated against the documented charset and lengths, and kept only in component state.
 - The fragment is removed at once with `history.replaceState`, so no history entry keeps it.
+  - **Correction (security review):** Next.js 16.4 patches `history.replaceState` so that its
+    router adopts the new URL, unless the state passed is its own (`__NA`). The first version
+    passed `history.state`, and it ran in a child effect, before the router (a parent) installed
+    the patch. Either way the router kept `#uid=…&token=…` as its canonical URL and wrote it back
+    to the address bar on the next router update. This was reproduced in Chromium with
+    `router.refresh()`. Passing `null` alone did not fix it. The removal now passes `null` and is
+    repeated once the render's effects have run, unless the page has moved on. A real-browser
+    test covers a router update, back and forward, remount and reload.
 - The page also sets `Referrer-Policy: no-referrer` through metadata.
 - A completed reset broadcasts session end to this browser's other tabs, because the backend
   revoked every session.

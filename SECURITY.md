@@ -107,11 +107,17 @@ enforced in the backend and, where possible, again in the database.
     HttpOnly cookie as on any page load.
   - One generic message for every failed sign-in; reset requests always show the API's single
     202 text (no account enumeration).
-  - `?next=` is followed only for same-origin application paths (open redirects refused).
+  - `?next=` is followed only for same-origin application paths (open redirects refused). The
+    input is checked before and after URL normalisation; dot segments, empty segments and
+    percent-encoded slashes, backslashes and control characters are refused.
+  - A tab is bound to the user it restored. Every later token rotation is verified with the API
+    (`/auth/me/` with the new token) before it is adopted. If another user has since signed in
+    in this browser, the tab discards the token, drops the previous user's cached data and
+    organization hint, and requires sign-in. It never switches identity silently.
   - Sign-out revokes on the server (refresh cookie + CSRF) before any tab drops its state;
     failure keeps the user signed in and says so.
-  - The reset `uid` and token are read from the URL fragment, removed from the address bar and
-    history at once, held only in memory, and the page sends no Referer.
+  - The reset `uid` and token are read from the URL fragment, removed from the address bar,
+    history and the router's own URL at once, held only in memory, and the page sends no Referer.
   - The session list shows only backend-recorded metadata; revoking other sessions requires
     confirmation.
   - Credential forms (`CredentialForm`) are `method="post"` and keep their controls disabled
