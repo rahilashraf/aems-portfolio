@@ -1,6 +1,7 @@
-import { act, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { http, HttpResponse } from "msw";
+import { StrictMode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { SESSION_CHANNEL } from "@/lib/auth/session-channel";
@@ -279,6 +280,95 @@ describe("ResetPasswordForm", () => {
     });
     expect(await screen.findByLabelText("New password", { selector: "input" })).toBeInTheDocument();
     expect(window.location.hash).toBe("");
+  });
+
+  /** Records the reset confirmation's body. */
+  function confirmEndpoint() {
+    const bodies: unknown[] = [];
+    server.use(
+      http.post("/api/v1/auth/password/reset/confirm/", async ({ request }) => {
+        bodies.push(await request.json());
+        return new HttpResponse(null, { status: 204 });
+      }),
+    );
+    return bodies;
+  }
+
+  function fragmentChange(url: string) {
+    act(() => {
+      window.history.pushState(null, "", url);
+      window.dispatchEvent(new HashChangeEvent("hashchange"));
+    });
+  }
+
+  it("keeps a valid link when the skip link (#main) or another in-page fragment is followed", async () => {
+    const bodies = confirmEndpoint();
+    openLink();
+    renderWithProviders(<ResetPasswordForm />);
+    await screen.findByLabelText("New password", { selector: "input" });
+
+    fragmentChange("/reset-password#main");
+    fragmentChange("/reset-password#somewhere-else");
+    expect(screen.queryByText("This reset link can't be used")).not.toBeInTheDocument();
+    // In-page fragments are left for the browser: only reset links are removed.
+    expect(window.location.hash).toBe("#somewhere-else");
+
+    await submit("a-new-password-1");
+    expect(await screen.findByRole("alert")).toHaveTextContent("Your password has been reset");
+    expect(bodies).toEqual([{ uid: "MQ", token: "abc-123", new_password: "a-new-password-1" }]); // pragma: allowlist secret
+  });
+
+  it("keeps a valid link when React runs the effect twice (StrictMode)", async () => {
+    const bodies = confirmEndpoint();
+    openLink();
+    // StrictMode at the root, as in the application (next.config.ts `reactStrictMode`): only
+    // then does React replay the effect on mount.
+    render(
+      <StrictMode>
+        <ResetPasswordForm />
+      </StrictMode>,
+    );
+    await screen.findByLabelText("New password", { selector: "input" });
+    expect(screen.queryByText("This reset link can't be used")).not.toBeInTheDocument();
+    expect(window.location.hash).toBe("");
+
+    await submit("a-new-password-1");
+    expect(await screen.findByRole("alert")).toHaveTextContent("Your password has been reset");
+    expect(bodies).toEqual([{ uid: "MQ", token: "abc-123", new_password: "a-new-password-1" }]); // pragma: allowlist secret
+  });
+
+  it("switches to a newer reset link opened while the form is showing", async () => {
+    const bodies = confirmEndpoint();
+    openLink();
+    renderWithProviders(<ResetPasswordForm />);
+    await screen.findByLabelText("New password", { selector: "input" });
+
+    fragmentChange("/reset-password#uid=Mg&token=def-456");
+    expect(window.location.hash).toBe("");
+    await submit("a-new-password-1");
+    expect(await screen.findByRole("alert")).toHaveTextContent("Your password has been reset");
+    expect(bodies).toEqual([{ uid: "Mg", token: "def-456", new_password: "a-new-password-1" }]); // pragma: allowlist secret
+  });
+
+  it("refuses, and removes, a broken reset link opened while the form is showing", async () => {
+    openLink();
+    renderWithProviders(<ResetPasswordForm />);
+    await screen.findByLabelText("New password", { selector: "input" });
+
+    fragmentChange("/reset-password#uid=MQ&token=<script>");
+    expect(await screen.findByRole("alert")).toHaveTextContent("This reset link can't be used");
+    expect(window.location.hash).toBe("");
+  });
+
+  it("does not bring a consumed link back when the page is mounted again", async () => {
+    openLink();
+    const first = renderWithProviders(<ResetPasswordForm />);
+    await screen.findByLabelText("New password", { selector: "input" });
+    first.unmount();
+
+    renderWithProviders(<ResetPasswordForm />);
+    expect(await screen.findByRole("alert")).toHaveTextContent("This reset link can't be used");
+    expect(window.location.href).not.toContain("abc-123");
   });
 
   it.each([

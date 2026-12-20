@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { consumeResetFragment, parseResetFragment } from "./reset-link";
+import { consumeResetFragment, isResetFragment, parseResetFragment } from "./reset-link";
 
 afterEach(() => {
   vi.useRealTimers();
@@ -29,6 +29,20 @@ describe("password reset link", () => {
     `#uid=MQ&token=${"a".repeat(129)}`,
   ])("refuses %j", (hash) => {
     expect(parseResetFragment(hash)).toBeNull();
+  });
+
+  it.each([
+    ["#uid=MQ&token=abc", true],
+    ["#uid=MQ&token=<script>", true],
+    ["#token=abc", true],
+    ["uid=MQ", true],
+    ["#main", false],
+    ["#", false],
+    ["", false],
+    ["#section-2", false],
+    ["#tokenish=1", false],
+  ])("tells whether %j is a reset link at all (%s)", (hash, expected) => {
+    expect(isResetFragment(hash)).toBe(expected);
   });
 
   it("removes the fragment from the address bar without a new history entry", () => {

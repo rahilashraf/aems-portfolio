@@ -24,6 +24,18 @@ export function parseResetFragment(hash: string): ResetLink | null {
 }
 
 /**
+ * Whether a fragment is a reset link at all, valid or not (it names a `uid` or a `token`). Other
+ * fragments are in-page navigation, such as the skip link's `#main`, and never replace a link the
+ * page has already accepted.
+ */
+export function isResetFragment(hash: string): boolean {
+  const fragment = hash.startsWith("#") ? hash.slice(1) : hash;
+  if (!fragment) return false;
+  const params = new URLSearchParams(fragment);
+  return params.has("uid") || params.has("token");
+}
+
+/**
  * Read the link from the current URL and remove the fragment without adding a history entry.
  *
  * Next.js (16.4) patches `history.replaceState` so that the router adopts the new URL as its own

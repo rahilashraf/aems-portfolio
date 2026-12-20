@@ -13,7 +13,7 @@ import { Button } from "@/components/ui/button";
 import { confirmPasswordReset } from "@/lib/api/endpoints";
 import { ApiError } from "@/lib/api/errors";
 import { PASSWORD_FIELD_MESSAGES, splitFieldErrors } from "@/lib/api/form-errors";
-import { consumeResetFragment, type ResetLink } from "@/lib/auth/reset-link";
+import { consumeResetFragment, isResetFragment, type ResetLink } from "@/lib/auth/reset-link";
 import { announceSessionEnded } from "@/lib/auth/session-channel";
 import { formatWait, useRetryCountdown } from "@/lib/hooks/use-retry-countdown";
 
@@ -58,12 +58,21 @@ export function ResetPasswordForm() {
     // The fragment exists only in the browser: read it after hydration, then remove it. A link
     // opened in a tab already on this page arrives as a fragment change.
     const read = () => {
+      const arrived = window.location.hash !== "";
       const link = consumeResetFragment();
-      setPhase(link ? { name: "form", link } : { name: "invalid" });
+      setPhase((current) => {
+        if (link) return { name: "form", link };
+        // Nothing new in the URL (this effect run again, as React's StrictMode does, after the
+        // fragment was removed): a link already accepted stays. A broken link is refused.
+        if (!arrived && current.name === "form") return current;
+        return { name: "invalid" };
+      });
     };
     read();
     const onHashChange = () => {
-      if (window.location.hash) read();
+      // Only a reset link replaces the current one. Any other fragment is in-page navigation,
+      // such as "Skip to main content" (#main), and must not discard a valid link.
+      if (isResetFragment(window.location.hash)) read();
     };
     window.addEventListener("hashchange", onHashChange);
     return () => window.removeEventListener("hashchange", onHashChange);
