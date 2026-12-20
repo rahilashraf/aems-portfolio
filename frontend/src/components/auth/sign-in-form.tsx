@@ -15,6 +15,7 @@ import { Button } from "@/components/ui/button";
 import { login } from "@/lib/api/endpoints";
 import { ApiError } from "@/lib/api/errors";
 import { splitFieldErrors } from "@/lib/api/form-errors";
+import { sameOriginDestination } from "@/lib/auth/redirect";
 import { formatWait, useRetryCountdown } from "@/lib/hooks/use-retry-countdown";
 
 import { describeError, type DescribedError } from "./describe-error";
@@ -55,7 +56,8 @@ export function SignInForm({ next }: { next: string }) {
     try {
       await login({ email: values.email.trim(), password: values.password });
       setSucceeded(true);
-      router.replace(next);
+      // Re-checked against the live origin at the point of use (defence in depth).
+      router.replace(sameOriginDestination(next, window.location.origin));
     } catch (error) {
       // Never keep a password that did not work in the form.
       form.resetField("password");
