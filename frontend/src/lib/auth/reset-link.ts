@@ -23,15 +23,29 @@ export function parseResetFragment(hash: string): ResetLink | null {
   return { uid, token };
 }
 
-/** Read the link from the current URL and remove the fragment without adding a history entry. */
+/**
+ * Read the link from the current URL and remove the fragment without adding a history entry.
+ *
+ * Next.js (16.4) patches `history.replaceState` so that the router adopts the new URL as its own
+ * (canonical) URL, unless the state passed is the router's own (`__NA`). The router writes its
+ * canonical URL back to the address bar on every later update (`router.refresh()`, a server
+ * action), so a fragment it still holds comes back. Two things are needed, and both were verified
+ * in a real browser (e2e/account.spec.ts):
+ * - the state passed is `null`, never `history.state` (which carries `__NA`);
+ * - the call is repeated once the current render's effects have run: on the first load this
+ *   runs in a child effect, before the router (a parent) has patched the History API, and the
+ *   unpatched call clears only the address bar. The repeat is skipped if the page moved on.
+ */
 export function consumeResetFragment(): ResetLink | null {
   const link = parseResetFragment(window.location.hash);
   if (window.location.hash) {
-    window.history.replaceState(
-      window.history.state,
-      "",
-      `${window.location.pathname}${window.location.search}`,
-    );
+    const clean = `${window.location.pathname}${window.location.search}`;
+    window.history.replaceState(null, "", clean);
+    setTimeout(() => {
+      if (`${window.location.pathname}${window.location.search}` === clean) {
+        window.history.replaceState(null, "", clean);
+      }
+    }, 0);
   }
   return link;
 }
