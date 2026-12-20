@@ -118,8 +118,15 @@ enforced in the backend and, where possible, again in the database.
     cookie, so the client never depends on reading a just-set cookie (WebKit delay). The
     double-submit and Origin/Referer checks are unchanged; the response is `no-store`; the token
     is kept only in memory, never logged, and is not a credential.
-  - Sign-out revokes on the server (refresh cookie + CSRF) before any tab drops its state;
-    failure keeps the user signed in and says so.
+  - Sign-out revokes on the server before any tab drops its state; failure keeps the user
+    signed in and says so. It revokes only sessions verified as the tab's own: under the refresh
+    lock it rotates the cookie, asks `/auth/me/` who owns the new token, and revokes by bearer
+    token with no cookie sent (`credentials: "omit"`), so the backend revokes exactly the verified
+    session. If another user has since signed in in this browser, only the tab's own session is
+    revoked and that user's session and tabs continue. The final cookie-clearing rotation
+    is answered 401 and recorded as an `auth.refresh.rejected` security event; this is expected.
+  - A reset link survives in-page navigation (the skip link's `#main`, other fragments and
+    StrictMode effect replays); only a new reset fragment replaces or invalidates it.
   - The reset `uid` and token are read from the URL fragment, removed from the address bar,
     history and the router's own URL at once, held only in memory, and the page sends no Referer.
   - The session list shows only backend-recorded metadata; revoking other sessions requires

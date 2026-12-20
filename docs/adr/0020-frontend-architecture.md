@@ -302,7 +302,8 @@ Also verified:
   - Bootstraps are single-flight in a tab and serialised across tabs (Web Lock `aems-csrf`,
     re-checking the cookie inside the lock). Two first-visit bootstraps in flight at once would
     each create a different secret, and the token of the one whose cookie lost would be refused.
-  - When the cookie is readable it is used as before. Logout uses the same path.
+  - When the cookie is readable it is used as before. (Sign-out no longer sends the cookie; see
+    "Sign-out and session end".)
 - **401** means the session ended.
 - **Other failures**, network errors and contract errors are thrown. They do not prove the session ended.
 
@@ -485,7 +486,7 @@ session mechanism and no backend change: every endpoint already existed in
 | `/reset-password#uid=…&token=…` | public | `POST /auth/password/reset/confirm/` (204) |
 | `/account/password` | signed in | `POST /auth/password/change/` |
 | `/account/sessions` | signed in | `GET /auth/sessions/?page_size=100`, `POST /auth/sessions/revoke-others/` |
-| account menu → Sign out | signed in | `POST /auth/logout/` (refresh cookie + CSRF) |
+| account menu → Sign out | signed in | `POST /auth/token/refresh/`, `GET /auth/me/`, `POST /auth/logout/` (bearer only, no cookie) |
 
 The account pages use the organization-less chooser frame with account navigation and a link
 back to `/`. The account menu (sidebar and header) gains Change password, Sessions and Sign out.
@@ -524,10 +525,30 @@ back to `/`. The account menu (sidebar and header) gains Change password, Sessio
 
 ### Sign-out and session end
 
-- `signOut()` revokes on the server first (`POST /auth/logout/`, which always answers 204, also
-  for an expired session). Only then does it drop the tab's state, forget the last-organization
-  hint and broadcast the end. If the server cannot be reached, the user stays signed in and is
-  told so. A live session is never left behind a signed-out screen.
+- `signOut()` revokes on the server first. Only then does it drop the tab's state, forget the
+  last-organization hint and, if the browser's session ended, broadcast the end. If the server
+  cannot be reached, the user stays signed in and is told so. A live session is never left
+  behind a signed-out screen.
+- **Only sessions verified as this tab's own are revoked** (`signOutSession`, R1b correction M1).
+  The whole sequence runs under the `aems-refresh` Web Lock, after any renewal in flight has
+  finished:
+  1. The cookie is rotated once (`POST /auth/token/refresh/`) and the owner of the new token is
+     asked of the server (`GET /auth/me/` with exactly that token).
+  2. Each revocation is `POST /auth/logout/` with `credentials: "omit"` and that session's access
+     token as bearer. With no cookie in the request, the backend revokes the bearer's own
+     session, the one just verified, and nothing else. A cookie that changes meanwhile cannot be
+     revoked by mistake (no check-then-use gap), and the response's cookie-clearing header is
+     ignored. No CSRF token is needed: no cookie authenticates the request.
+  3. If the cookie belongs to the tab's user, its session is revoked, and the tab's own token is
+     revoked as well when it names another session. One more rotation then gets the 401 that
+     clears the dead cookie. The browser's session has ended: every tab is told (`signed-out`).
+  4. If the cookie belongs to another user (Y signed in elsewhere and this tab has not noticed
+     yet), only the tab's own token is revoked; Y's cookie and tabs are untouched. This tab drops
+     its token, cached queries and organization hint, and goes to `/signed-out` without telling
+     other tabs.
+  5. If the cookie has already ended, the tab's own token is revoked and the end is announced.
+  A failed rotation, verification or revocation (other than a 401 meaning "already ended")
+  revokes nothing further and keeps the tab signed in, with the error shown.
 - The cross-tab message gains an optional `reason` (`signed-out` or `expired`), still with no
   token or user data.
 - An unauthenticated tab goes to `/signed-out?next=<current path>`, so signing in returns there.
@@ -554,14 +575,22 @@ version adopted it, so tab A silently became Y with X's page and cached data sti
   tab started earlier can then never complete after the sign-in and put the old cookie back.
 - No protocol change: the same endpoints, cookies and CSRF handling as before, and no token,
   user id or credential in storage or cross-tab messages.
-- Sign-out in a tab that has not yet noticed the switch revokes whichever session the cookie
-  holds (Y's) and ends every tab. This fails safe: no tab adopts an identity, and the user signs
-  in again.
+- Sign-out in a tab that has not yet noticed the switch revokes only that tab's own session
+  (see "Sign-out and session end").
+  - **Correction (security review M1):** the first version sent the cookie, so the backend
+    revoked whichever session the cookie held, Y's, and every tab of Y was signed out. This was
+    reproduced against the real backend (the revoked session belonged to Y).
 
 ### Password reset
 
-- The link's `uid` and `token` are read from the fragment after hydration (also on `hashchange`),
-  validated against the documented charset and lengths, and kept only in component state.
+- The link's `uid` and `token` are read from the fragment after hydration, validated against the
+  documented charset and lengths, and kept only in component state.
+- A later `hashchange` is read only when the new fragment is a reset link (`uid` or `token`
+  present): a newer valid link replaces the current one, a malformed one is refused and
+  removed. Other fragments, such as the skip link's `#main`, leave the form as it is. A repeated
+  effect with no fragment (React StrictMode) keeps an accepted link.
+  - **Correction (security review M2):** the first version re-read on every `hashchange`, so
+    activating "Skip to main content" turned a valid link into "can't be used".
 - The fragment is removed at once with `history.replaceState`, so no history entry keeps it.
   - **Correction (security review):** Next.js 16.4 patches `history.replaceState` so that its
     router adopts the new URL, unless the state passed is its own (`__NA`). The first version
