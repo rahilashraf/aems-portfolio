@@ -117,7 +117,9 @@ test("first-visit sign-in, renewal, a second tab and sign-out with an unreadable
   await second.goto(LAKESIDE());
   await expectOverview(second);
 
-  // Sign-out also needs the CSRF header.
+  // Sign-out checks whose session the cookie holds (a refresh, which needs the CSRF header),
+  // revokes it by bearer token, then clears the cookie with a refresh the server rejects.
+  const refreshesBeforeSignOut = watched.refreshes.length;
   const logout = page.waitForResponse(
     (response) =>
       response.url().endsWith("/api/v1/auth/logout/") && response.request().method() === "POST",
@@ -134,7 +136,10 @@ test("first-visit sign-in, renewal, a second tab and sign-out with an unreadable
 
   expect(watched.csrfFailures).toEqual([]);
   expect(secondWatched.csrfFailures).toEqual([]);
-  expect(watched.refreshes.every((status) => status === 200)).toBe(true);
+  const beforeSignOut = watched.refreshes.slice(0, refreshesBeforeSignOut);
+  expect(beforeSignOut.length).toBeGreaterThan(0);
+  expect(beforeSignOut.every((status) => status === 200)).toBe(true);
+  await expect.poll(() => watched.refreshes.slice(refreshesBeforeSignOut)).toEqual([200, 401]);
   expect(secondWatched.refreshes).toEqual([200]);
   await expectNoTokenLeak(
     page,

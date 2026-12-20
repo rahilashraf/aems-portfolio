@@ -13,9 +13,9 @@ import {
 } from "./schemas";
 
 /**
- * The only backend endpoints the frontend calls (all in docs/api/openapi.yaml). Cookie-authenticated
- * session endpoints (CSRF, token refresh and logout) live in `@/lib/auth/refresh` and
- * `@/lib/auth/logout`.
+ * The only backend endpoints the frontend calls (all in docs/api/openapi.yaml). The session
+ * endpoints (CSRF and token refresh, with the refresh cookie; logout, with a bearer token only)
+ * live in `@/lib/auth/refresh` and `@/lib/auth/logout`.
  */
 
 /** Organizations per chooser page; the organization switcher asks for up to 100. */
@@ -62,8 +62,8 @@ export function getOrganizationMembership(organizationId: string, signal?: Abort
 
 /*
  * Authentication and account endpoints (R1b). Passwords travel only in JSON request bodies to
- * same-origin `/api/v1/` paths; they are never put in URLs, stored or logged. Logout is in
- * `@/lib/auth/logout` because it authenticates with the refresh cookie and CSRF.
+ * same-origin `/api/v1/` paths; they are never put in URLs, stored or logged. Sign-out is in
+ * `@/lib/auth/logout`, which must verify whose session the shared refresh cookie holds first.
  */
 
 /** Sessions per page on the session management page (the API maximum). */

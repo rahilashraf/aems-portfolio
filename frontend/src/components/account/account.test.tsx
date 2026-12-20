@@ -291,7 +291,7 @@ describe("AccountMenu sign-out", () => {
       refreshHandler(["access-1"]).handler,
       meHandler,
       http.post("/api/v1/auth/logout/", ({ request }) => {
-        logout.push(request.headers.get("x-csrftoken"));
+        logout.push(request.headers.get("authorization"), request.headers.get("x-csrftoken"));
         return new HttpResponse(null, { status: 204 });
       }),
     );
@@ -311,7 +311,8 @@ describe("AccountMenu sign-out", () => {
     );
     await user.click(screen.getByRole("menuitem", { name: "Sign out" }));
     await waitFor(() => expect(router.replace).toHaveBeenCalledWith("/signed-out"));
-    expect(logout).toEqual(["csrf-cookie-value"]);
+    // Revoked by bearer token only (the cookie's session was verified as this user's first).
+    expect(logout).toEqual(["Bearer access-1", null]);
     expect(tokenStore.get()).toBeNull();
     expect(window.localStorage.getItem(LAST_ORGANIZATION_KEY)).toBeNull();
     await waitFor(() =>

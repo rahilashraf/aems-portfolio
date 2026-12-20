@@ -91,10 +91,13 @@ function dataEndpoint(expired = 1) {
   return { handler, seen };
 }
 
-function logoutEndpoint() {
-  const calls = { count: 0 };
-  const handler = http.post("/api/v1/auth/logout/", () => {
+function logoutEndpoint(fail = false) {
+  const calls = { count: 0, bearers: [] as (string | null)[], csrf: [] as (string | null)[] };
+  const handler = http.post("/api/v1/auth/logout/", ({ request }) => {
     calls.count += 1;
+    calls.bearers.push(bearer(request));
+    calls.csrf.push(request.headers.get("x-csrftoken"));
+    if (fail) return HttpResponse.error();
     return new HttpResponse(null, { status: 204 });
   });
   return { handler, calls };
@@ -111,8 +114,9 @@ function listenToOtherTabs() {
 const thingSchema = z.object({ owner: z.string() });
 
 function Probe() {
-  const { state } = useSession();
+  const { state, signOut } = useSession();
   const [result, setResult] = useState("idle");
+  const [signedOut, setSignedOut] = useState("idle");
   const load = () =>
     apiRequest("/things/", { schema: thingSchema }).then(
       (data) => setResult(`data:${data.owner}`),
@@ -126,6 +130,18 @@ function Probe() {
         {state.status === "authenticated" ? `:${state.user.full_name}` : ""}
       </p>
       <p data-testid="result">{result}</p>
+      <p data-testid="sign-out">{signedOut}</p>
+      <button
+        type="button"
+        onClick={() =>
+          void signOut().then(
+            () => setSignedOut("done"),
+            (error: unknown) => setSignedOut(`error:${(error as Error).name}`),
+          )
+        }
+      >
+        Sign out
+      </button>
       <button type="button" onClick={() => void load()}>
         Load
       </button>
@@ -326,5 +342,156 @@ describe("session identity binding (R1b cross-tab identity)", () => {
     expect(data.seen).toEqual(["x-1"]);
     expect(screen.getByTestId("status")).toHaveTextContent("authenticated:Ada Lovelace");
     failVerification = false;
+  });
+});
+
+/**
+ * M1: the browser's one refresh cookie may belong to user Y by the time X signs out in tab A. Sign-
+ * out must revoke only X's sessions (by bearer token), never Y's, and must not announce an end to
+ * Y's tabs; X's tab must keep nothing usable.
+ */
+describe("sign-out with a shared refresh cookie (M1)", () => {
+  it("same user: verifies the cookie, revokes by bearer only, clears it and ends every tab", async () => {
+    // Bootstrap x-1; the sign-out's check rotates to x-2; the final refresh is rejected.
+    const refresh = refreshHandler(["x-1", "x-2", ""]);
+    const me = meEndpoint();
+    const logout = logoutEndpoint();
+    server.use(refresh.handler, me.handler, logout.handler);
+    const otherTabs = listenToOtherTabs();
+    const queryClient = renderTab();
+    await signedInAsX(queryClient);
+
+    await userEvent.click(screen.getByRole("button", { name: "Sign out" }));
+    await waitFor(() => expect(screen.getByTestId("sign-out")).toHaveTextContent("done"));
+
+    expect(me.seen).toEqual(["x-1", "x-2"]);
+    expect(logout.calls.bearers).toEqual(["x-2", "x-1"]);
+    expect(logout.calls.csrf).toEqual([null, null]);
+    expect(refresh.calls.count).toBe(3);
+    expect(screen.getByTestId("status")).toHaveTextContent(/^unauthenticated:signed-out$/);
+    expect(tokenStore.get()).toBeNull();
+    expect(queryClient.getQueryCache().getAll()).toHaveLength(0);
+    expect(window.localStorage.getItem(LAST_ORGANIZATION_KEY)).toBeNull();
+    await waitFor(() =>
+      expect(otherTabs.messages).toEqual([{ type: "session-ended", reason: "signed-out" }]),
+    );
+    otherTabs.close();
+  });
+
+  it("the cookie is Y's: revokes only X's session, leaves Y's alone and tells no other tab", async () => {
+    const refresh = refreshHandler(["x-1", "y-1"]);
+    const me = meEndpoint();
+    const logout = logoutEndpoint();
+    server.use(refresh.handler, me.handler, logout.handler);
+    const otherTabs = listenToOtherTabs();
+    const queryClient = renderTab();
+    await signedInAsX(queryClient);
+
+    await userEvent.click(screen.getByRole("button", { name: "Sign out" }));
+    await waitFor(() => expect(screen.getByTestId("sign-out")).toHaveTextContent("done"));
+    await settle();
+
+    // Y's token was only verified; the only revocation is X's own, by X's token.
+    expect(me.seen).toEqual(["x-1", "y-1"]);
+    expect(logout.calls.bearers).toEqual(["x-1"]);
+    // No clearing refresh either: Y's cookie stays as it is.
+    expect(refresh.calls.count).toBe(2);
+    expect(otherTabs.messages).toEqual([]);
+    // X's tab keeps nothing: no token, no cached data, not Y.
+    expect(screen.getByTestId("status")).toHaveTextContent(/^unauthenticated:signed-out$/);
+    expect(screen.queryByText(/Grace Hopper/)).not.toBeInTheDocument();
+    expect(tokenStore.get()).toBeNull();
+    expect(queryClient.getQueryCache().getAll()).toHaveLength(0);
+    otherTabs.close();
+  });
+
+  it("the cookie's session has expired or there is none: revokes X's own session and ends every tab", async () => {
+    const refresh = refreshHandler(["x-1", ""]);
+    const me = meEndpoint();
+    const logout = logoutEndpoint();
+    server.use(refresh.handler, me.handler, logout.handler);
+    const otherTabs = listenToOtherTabs();
+    await signedInAsX(renderTab());
+
+    await userEvent.click(screen.getByRole("button", { name: "Sign out" }));
+    await waitFor(() => expect(screen.getByTestId("sign-out")).toHaveTextContent("done"));
+
+    expect(logout.calls.bearers).toEqual(["x-1"]);
+    expect(screen.getByTestId("status")).toHaveTextContent(/^unauthenticated:signed-out$/);
+    await waitFor(() =>
+      expect(otherTabs.messages).toEqual([{ type: "session-ended", reason: "signed-out" }]),
+    );
+    otherTabs.close();
+  });
+
+  it("waits for a renewal and its identity check under way, then signs out after it", async () => {
+    const refresh = refreshHandler(["x-1", "x-2", "x-3", ""]);
+    const me = meEndpoint();
+    const data = dataEndpoint();
+    const logout = logoutEndpoint();
+    server.use(refresh.handler, me.handler, data.handler, logout.handler);
+    await signedInAsX(renderTab());
+    const release = me.holdNext();
+
+    // A request's 401 starts a renewal; its identity check (x-2) is held.
+    await userEvent.click(screen.getByRole("button", { name: "Load" }));
+    await waitFor(() => expect(me.seen).toEqual(["x-1", "x-2"]));
+    await userEvent.click(screen.getByRole("button", { name: "Sign out" }));
+    await settle();
+    // Nothing is checked or revoked while the renewal is unfinished: no rotation races it.
+    expect(refresh.calls.count).toBe(2);
+    expect(logout.calls.count).toBe(0);
+
+    release();
+    await waitFor(() => expect(screen.getByTestId("sign-out")).toHaveTextContent("done"));
+    expect(refresh.calls.count).toBe(4);
+    expect(me.seen).toEqual(["x-1", "x-2", "x-3"]);
+    expect(logout.calls.bearers).toEqual(["x-3", "x-2"]);
+    expect(tokenStore.get()).toBeNull();
+  });
+
+  it("does nothing more when the renewal under way finds the cookie is Y's", async () => {
+    const refresh = refreshHandler(["x-1", "y-1"]);
+    const me = meEndpoint();
+    const data = dataEndpoint();
+    const logout = logoutEndpoint();
+    server.use(refresh.handler, me.handler, data.handler, logout.handler);
+    const otherTabs = listenToOtherTabs();
+    await signedInAsX(renderTab());
+    const release = me.holdNext();
+
+    await userEvent.click(screen.getByRole("button", { name: "Load" }));
+    await waitFor(() => expect(me.seen).toEqual(["x-1", "y-1"]));
+    await userEvent.click(screen.getByRole("button", { name: "Sign out" }));
+    release();
+    await waitFor(() => expect(screen.getByTestId("sign-out")).toHaveTextContent("done"));
+    await settle();
+
+    // The renewal already left the tab (switched); the sign-out touches nothing of Y's.
+    expect(screen.getByTestId("status")).toHaveTextContent(/^unauthenticated:switched$/);
+    expect(refresh.calls.count).toBe(2);
+    expect(logout.calls.count).toBe(0);
+    expect(otherTabs.messages).toEqual([]);
+    otherTabs.close();
+  });
+
+  it("stays signed in, with renewal, when the revocation fails", async () => {
+    const refresh = refreshHandler(["x-1", "x-2"]);
+    const me = meEndpoint();
+    const logout = logoutEndpoint(true);
+    server.use(refresh.handler, me.handler, logout.handler);
+    const otherTabs = listenToOtherTabs();
+    const queryClient = renderTab();
+    await signedInAsX(queryClient);
+
+    await userEvent.click(screen.getByRole("button", { name: "Sign out" }));
+    await waitFor(() =>
+      expect(screen.getByTestId("sign-out")).toHaveTextContent("error:NetworkError"),
+    );
+    expect(screen.getByTestId("status")).toHaveTextContent("authenticated:Ada Lovelace");
+    expect(tokenStore.get()?.value).toBe("x-1");
+    expect(queryClient.getQueryData(["organizations", "membership", ORG_A])).toBeDefined();
+    expect(otherTabs.messages).toEqual([]);
+    otherTabs.close();
   });
 });

@@ -19,9 +19,13 @@ import { createQueryClient, queryKeys } from "@/lib/api/query";
 import { type TokenResponse, type User } from "@/lib/api/schemas";
 import { forgetOrganization } from "@/lib/org/last-organization";
 
-import { logout } from "./logout";
+import { signOutSession, type SignOutScope } from "./logout";
 import { rotateRefreshToken } from "./refresh";
-import { createRefreshCoordinator, type RefreshCoordinator } from "./refresh-coordinator";
+import {
+  createRefreshCoordinator,
+  withRefreshLock,
+  type RefreshCoordinator,
+} from "./refresh-coordinator";
 import { openSessionChannel, type SessionChannel, type SessionEndReason } from "./session-channel";
 import { RENEW_BEFORE_EXPIRY_MS, tokenStore } from "./token-store";
 
@@ -45,9 +49,13 @@ import { RENEW_BEFORE_EXPIRY_MS, tokenStore } from "./token-store";
  * session never accepts a result that belongs to the previous one. An ended session makes no
  * further refresh requests until a new bootstrap.
  *
- * Sign-out (R1b): the server revokes the session first (`POST /auth/logout/`); only then is the
- * tab's state dropped and the other tabs told. If the server cannot be reached the user stays
- * signed in and is told so, rather than leaving a live session behind a signed-out screen.
+ * Sign-out (R1b): the server revokes the session first; only then is the tab's state dropped. If
+ * the server cannot be reached the user stays signed in and is told so, rather than leaving a live
+ * session behind a signed-out screen. The shared refresh cookie may belong to another user by now,
+ * so sign-out never revokes by cookie: under the refresh lock it verifies whose session the cookie
+ * holds and revokes only this user's sessions, each by its own bearer token (`signOutSession`).
+ * The other tabs are told only when the browser's session was this user's; otherwise the other
+ * user stays signed in and only this tab leaves.
  *
  * Identity binding (R1b): a tab is bound to the user its bootstrap loaded. The browser has one
  * refresh cookie for every tab, so signing in as another user in one tab hands the other tabs that
@@ -240,11 +248,36 @@ export function SessionProvider({
   );
 
   const signOut = useCallback(async () => {
-    await logout();
-    // The browser no longer holds a session: forget this browser's organization hint too.
+    // No renewal of this tab may start meanwhile, and one already under way (rotation and
+    // identity check) finishes first: the sign-out then sees the cookie as it ends up.
+    clearTimer();
+    await pending.current?.promise.catch(() => undefined);
+    // That renewal may itself have ended the tab (session over, or the cookie now another user's).
+    if (ended.current) return;
+    const current = tokenStore.get();
+    let scope: SignOutScope;
+    try {
+      scope = await withRefreshLock(() =>
+        signOutSession({
+          ownToken: current && current.expiresAt > Date.now() ? current.value : null,
+          user: boundUser.current,
+        }),
+      );
+    } catch (error) {
+      // Nothing was revoked: the session goes on, renewal included.
+      const token = tokenStore.get();
+      if (token && !ended.current) scheduleRenewal(token.renewAt);
+      throw error;
+    }
     forgetOrganization();
-    end("signed-out");
-  }, [end]);
+    if (scope === "browser") {
+      end("signed-out");
+    } else {
+      // The browser's session belongs to another user, who stays signed in: only this tab
+      // leaves, and nothing is announced to the other tabs.
+      drop("signed-out");
+    }
+  }, [clearTimer, drop, end, scheduleRenewal]);
 
   // The API client reaches the session only through this bridge.
   useEffect(() => {
