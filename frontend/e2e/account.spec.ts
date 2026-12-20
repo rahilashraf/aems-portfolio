@@ -9,6 +9,7 @@ import {
   laneFor,
   passwordResetLink,
   requireBackend,
+  revoke,
   seed,
   signIn,
   signInWithForm,
@@ -235,11 +236,11 @@ test.describe("sign-out", () => {
     const session = await signIn(page, accounts.viewer);
     await page.goto(`/o/${seed().organizations.northwind.id}`);
     await expect(page.getByRole("heading", { level: 1, name: "Overview" })).toBeVisible();
-    // The server revokes the session behind the page's back, then the user signs out.
-    const context = page.context();
-    await context.request.post("/api/v1/auth/logout/", {
-      headers: { Authorization: `Bearer ${session.accessToken}` },
-    });
+    // The server revokes the session behind the page's back (another device: bearer only, no
+    // browser cookie, so no CSRF check; `revoke` fails unless the API answers 204), then the user
+    // signs out. Posting from this page's context sent the refresh cookie without a CSRF header:
+    // that got 403 and revoked nothing, so the test never ended the session first.
+    await revoke(session);
     const menu = await openAccountMenu(page);
     await menu.getByRole("menuitem", { name: "Sign out" }).click();
     await expect(page).toHaveURL("/signed-out");
