@@ -283,6 +283,21 @@ test.describe("cross-tab identity", () => {
         response.url().endsWith("/api/v1/auth/token/refresh/") &&
         response.request().method() === "POST",
     );
+    // The clock belongs to the whole browser context, so tab B (visible too) renews in the same
+    // fast-forward: its rotation of Y's cookie, then its identity check. Both are awaited before
+    // tab B is reloaded, so the reload never cuts off a rotation the server has already committed
+    // (that would present a superseded refresh token: reuse detection, session revoked).
+    expect(await tabB.evaluate(() => document.visibilityState)).toBe("visible");
+    const renewalB = tabB.waitForResponse(
+      (response) =>
+        response.url().endsWith("/api/v1/auth/token/refresh/") &&
+        response.request().method() === "POST",
+    );
+    const verifiedB = tabB.waitForResponse(
+      (response) =>
+        response.url().endsWith("/api/v1/auth/me/") &&
+        response.request().headers().authorization !== undefined,
+    );
     // Access tokens live 10 minutes; renewal is due 60 s before expiry.
     await page.clock.fastForward("09:05");
     expect((await renewal).status()).toBe(200);
@@ -303,6 +318,85 @@ test.describe("cross-tab identity", () => {
       null,
     );
     await expect(tabB).toHaveURL(northwind);
+    expect((await renewalB).status()).toBe(200);
+    const verificationB = await verifiedB;
+    expect(verificationB.status()).toBe(200);
+    await verificationB.finished();
+    await tabB.reload();
+    await expectOverview(tabB, "Northwind Academy");
+    await expect(tabB.getByText("Lakeside University")).toHaveCount(0);
+  });
+
+  test("signing out in a tab that has not noticed another user's sign-in revokes only its own session", async ({
+    context,
+    page,
+    accounts,
+  }) => {
+    // X (Lakeside) in tab A; Y (Northwind) then signs in in tab B, replacing the browser's one
+    // refresh cookie. Tab A has not refreshed since, so it still shows X with X's access token.
+    const x = accounts.solo;
+    const y = accounts.viewer;
+    const northwind = `/o/${seed().organizations.northwind.id}`;
+    const tokensOfA: { url: string; token: string }[] = [];
+    page.on("request", (request) => {
+      const token = request.headers().authorization?.replace(/^Bearer /, "");
+      if (token) tokensOfA.push({ url: request.url(), token });
+    });
+    await signInWithForm(page, x, `/sign-in?${new URLSearchParams({ next: lakesidePath() })}`);
+    await expectOverview(page, "Lakeside University");
+    const tabB = await context.newPage();
+    await signInWithForm(tabB, y, `/sign-in?${new URLSearchParams({ next: northwind })}`);
+    await expectOverview(tabB, "Northwind Academy");
+    await expect(
+      page.getByText("Lakeside University").filter({ visible: true }).first(),
+    ).toBeVisible();
+    const xToken = tokensOfA.at(-1)!.token;
+    expect(xToken).toBeTruthy();
+    const usedBefore = tokensOfA.length;
+
+    // Every sign-out request tab A sends, with all its headers (cookies included).
+    const logouts: Promise<Record<string, string>>[] = [];
+    page.on("request", (request) => {
+      if (request.url().endsWith("/api/v1/auth/logout/")) logouts.push(request.allHeaders());
+    });
+    // Nothing may reach tab B: it must not navigate on its own.
+    const navigationsOfB: string[] = [];
+    tabB.on("framenavigated", (frame) => {
+      if (frame === tabB.mainFrame()) navigationsOfB.push(frame.url());
+    });
+
+    const menu = await openAccountMenu(page);
+    await menu.getByRole("menuitem", { name: "Sign out" }).click();
+    await expect(page).toHaveURL("/signed-out");
+    await expect(page.getByRole("heading", { level: 1, name: "You're signed out" })).toBeVisible();
+    await expect(page.getByText("Lakeside University")).toHaveCount(0);
+    await expect(page.getByText("Northwind Academy")).toHaveCount(0);
+
+    // Only X's own session was revoked, by X's bearer token, with no cookie (so never Y's).
+    const sent = await Promise.all(logouts);
+    expect(sent.map((headers) => headers.authorization)).toEqual([`Bearer ${xToken}`]);
+    expect(sent.every((headers) => headers.cookie === undefined)).toBe(true);
+    // X's session is over on the server: its access token is refused at once.
+    const me = await page.request.get("/api/v1/auth/me/", {
+      headers: { Authorization: `Bearer ${xToken}` },
+    });
+    expect(me.status()).toBe(401);
+    // From the click on, tab A used a token only to check whose the cookie is (GET /auth/me/) and
+    // to revoke X's session: nothing else, and no application data with anyone's token.
+    const usedAfter = tokensOfA.slice(usedBefore);
+    expect(
+      usedAfter.filter(
+        ({ url }) => !url.endsWith("/api/v1/auth/me/") && !url.endsWith("/api/v1/auth/logout/"),
+      ),
+    ).toEqual([]);
+    expect(
+      usedAfter.filter(({ url }) => url.endsWith("/api/v1/auth/logout/")).map(({ token }) => token),
+    ).toEqual([xToken]);
+
+    // Y is untouched: tab B was told nothing, still works, and its session survives a reload.
+    expect(navigationsOfB).toEqual([]);
+    await expect(tabB).toHaveURL(northwind);
+    await expectOverview(tabB, "Northwind Academy");
     await tabB.reload();
     await expectOverview(tabB, "Northwind Academy");
     await expect(tabB.getByText("Lakeside University")).toHaveCount(0);
@@ -353,6 +447,17 @@ test.describe("password reset", () => {
     expect(page.url()).toBe("http://localhost:3100/reset-password");
     expect(referers.some((referer) => referer.includes("token="))).toBe(false);
     await expectAccessible(page, "reset-password");
+
+    // Keyboard users meet "Skip to main content" first. Following it (#main) moves focus to the
+    // main region and must leave the valid link usable: the reset below completes with it.
+    await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
+    await page.keyboard.press("Tab");
+    await expect(page.getByRole("link", { name: "Skip to main content" })).toBeFocused();
+    await page.keyboard.press("Enter");
+    await expect(page.locator("#main")).toBeFocused();
+    await expect(page).toHaveURL("/reset-password#main");
+    await expect(page.getByLabel("New password", { exact: true })).toBeVisible();
+    await expect(page.getByText("This reset link can't be used")).toHaveCount(0);
 
     // Mismatch is caught here; the backend's rules apply to the password itself.
     const fresh = `E2e-reset-${Date.now()}-Pass`;
