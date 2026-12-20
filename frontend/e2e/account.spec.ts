@@ -163,6 +163,35 @@ test.describe("sign-in", () => {
     await expect(page).toHaveURL(/^http:\/\/localhost:3100\/(organizations|o\/[0-9a-f-]+)$/);
     await expect(page.getByRole("heading", { level: 1 })).toBeVisible();
   });
+
+  test("never leaves the origin through a dot-segment or encoded next", async ({
+    context,
+    page,
+    accounts,
+  }) => {
+    // Every external host is answered locally, so a regression is observed, not followed.
+    const external: string[] = [];
+    await context.route(
+      (url) => url.hostname !== "localhost",
+      async (route) => {
+        external.push(route.request().url());
+        await route.fulfill({ status: 200, contentType: "text/html", body: "<h1>external</h1>" });
+      },
+    );
+    const navigations: string[] = [];
+    page.on("framenavigated", (frame) => {
+      if (frame === page.mainFrame()) navigations.push(frame.url());
+    });
+    // Each normalises (WHATWG URL) to "//evil.test/…", a protocol-relative URL: the R1b open
+    // redirect. Three real sign-ins stay within the per-address and per-account limits.
+    for (const next of ["/.//evil.test/sign-in", "/%2e//evil.test", "/..//evil.test"]) {
+      await signInWithForm(page, accounts.solo, `/sign-in?${new URLSearchParams({ next })}`);
+      await expect(page).toHaveURL(/^http:\/\/localhost:3100\/(organizations|o\/[0-9a-f-]+)$/);
+      await expect(page.getByRole("heading", { level: 1 })).toBeVisible();
+    }
+    expect(external).toEqual([]);
+    expect(navigations.every((url) => new URL(url).origin === "http://localhost:3100")).toBe(true);
+  });
 });
 
 test.describe("sign-out", () => {
@@ -214,6 +243,68 @@ test.describe("sign-out", () => {
     const menu = await openAccountMenu(page);
     await menu.getByRole("menuitem", { name: "Sign out" }).click();
     await expect(page).toHaveURL("/signed-out");
+  });
+});
+
+test.describe("cross-tab identity", () => {
+  test("a tab never becomes another user who signed in in another tab", async ({
+    context,
+    page,
+    accounts,
+  }) => {
+    // X (Lakeside only) in tab A; Y (Northwind only) then signs in in tab B of the same browser,
+    // which replaces the browser's one refresh cookie with Y's.
+    const x = accounts.solo;
+    const y = accounts.viewer;
+    const northwind = `/o/${seed().organizations.northwind.id}`;
+    await page.clock.install();
+    await signInWithForm(page, x, `/sign-in?${new URLSearchParams({ next: lakesidePath() })}`);
+    await expectOverview(page, "Lakeside University");
+
+    const tabB = await context.newPage();
+    await signInWithForm(tabB, y, `/sign-in?${new URLSearchParams({ next: northwind })}`);
+    await expectOverview(tabB, "Northwind Academy");
+
+    // Tab A's next refresh rotates Y's cookie. Record what tab A does with the token it gets.
+    const rotated: string[] = [];
+    const usedTokens: { url: string; token: string }[] = [];
+    page.on("response", async (response) => {
+      if (response.url().endsWith("/api/v1/auth/token/refresh/") && response.ok()) {
+        rotated.push(((await response.json()) as { access_token: string }).access_token);
+      }
+    });
+    page.on("request", (request) => {
+      const token = request.headers().authorization?.replace(/^Bearer /, "");
+      if (token) usedTokens.push({ url: request.url(), token });
+    });
+    const renewal = page.waitForResponse(
+      (response) =>
+        response.url().endsWith("/api/v1/auth/token/refresh/") &&
+        response.request().method() === "POST",
+    );
+    // Access tokens live 10 minutes; renewal is due 60 s before expiry.
+    await page.clock.fastForward("09:05");
+    expect((await renewal).status()).toBe(200);
+
+    // Tab A leaves for the signed-out page (no return to X's page), showing nothing of X or Y.
+    await expect(page).toHaveURL("/signed-out");
+    await expect(page.getByRole("heading", { level: 1, name: "You're signed out" })).toBeVisible();
+    await expect(page.getByText("Lakeside University")).toHaveCount(0);
+    await expect(page.getByText("Northwind Academy")).toHaveCount(0);
+    // Y's token was only checked (GET /auth/me/), never used for application data.
+    expect(rotated.length).toBeGreaterThan(0);
+    const misuse = usedTokens.filter(
+      ({ url, token }) => rotated.includes(token) && !url.endsWith("/api/v1/auth/me/"),
+    );
+    expect(misuse).toEqual([]);
+    // X's organization hint is gone; Y's session is untouched in tab B, also after a reload.
+    expect(await page.evaluate(() => window.localStorage.getItem("aems.lastOrganization"))).toBe(
+      null,
+    );
+    await expect(tabB).toHaveURL(northwind);
+    await tabB.reload();
+    await expectOverview(tabB, "Northwind Academy");
+    await expect(tabB.getByText("Lakeside University")).toHaveCount(0);
   });
 });
 
@@ -312,6 +403,69 @@ test.describe("password reset", () => {
     ).toBeVisible();
     await page.getByRole("link", { name: "Request a new link" }).click();
     await expect(page).toHaveURL("/forgot-password");
+  });
+
+  test("a consumed link never comes back: router updates, back and forward, remount", async ({
+    page,
+  }) => {
+    const token = `e2e-fragment-${randomUUID()}`;
+    const leaks: string[] = [];
+    page.on("request", (request) => {
+      const headers = Object.values(request.headers()).join("\n");
+      if (`${request.url()}\n${headers}`.includes(token)) leaks.push(request.url());
+    });
+    page.on("console", (message) => {
+      if (message.text().includes(token)) leaks.push(`console: ${message.text()}`);
+    });
+    const address = () => page.evaluate(() => window.location.href);
+
+    await page.goto(`/reset-password#uid=AAAA&token=${token}`);
+    await expect(page.getByLabel("New password", { exact: true })).toBeVisible();
+    await expect.poll(address).toBe("http://localhost:3100/reset-password");
+
+    // An ordinary router update (as a server action or router.refresh() makes) used to write the
+    // fragment back from the router's own URL. The push after it is processed in order, so once
+    // the next page shows, the refresh has been committed to the history entry.
+    const refreshed = page.waitForResponse(
+      (response) => response.request().headers()["rsc"] === "1",
+    );
+    await page.evaluate(() => {
+      (window as unknown as { next: { router: { refresh(): void } } }).next.router.refresh();
+    });
+    await refreshed;
+    await expect.poll(address).toBe("http://localhost:3100/reset-password");
+    await page.evaluate(() => {
+      (window as unknown as { next: { router: { push(href: string): void } } }).next.router.push(
+        "/forgot-password",
+      );
+    });
+    await expect(
+      page.getByRole("heading", { level: 1, name: "Reset your password" }),
+    ).toBeVisible();
+
+    // Back and forward: the entry is the clean URL, and the remounted page has no link to use.
+    await page.goBack();
+    await expect(page).toHaveURL("/reset-password");
+    await expect(
+      page.getByRole("alert").filter({ hasText: "This reset link can't be used" }),
+    ).toBeVisible();
+    expect(await address()).toBe("http://localhost:3100/reset-password");
+    await page.goForward();
+    await expect(page).toHaveURL("/forgot-password");
+    await page.goBack();
+    await expect(page).toHaveURL("/reset-password");
+    await page.reload();
+    await expect(
+      page.getByRole("alert").filter({ hasText: "This reset link can't be used" }),
+    ).toBeVisible();
+    expect(await address()).toBe("http://localhost:3100/reset-password");
+
+    // Never sent (URL, query, Referer or any header), logged or stored.
+    expect(leaks).toEqual([]);
+    const stored = await page.evaluate(() =>
+      JSON.stringify([{ ...window.localStorage }, { ...window.sessionStorage }, document.cookie]),
+    );
+    expect(stored).not.toContain(token);
   });
 });
 
