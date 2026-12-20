@@ -42,6 +42,11 @@ export interface RequestOptions<T extends z.ZodType> {
   signal?: AbortSignal;
   /** Default true: send the bearer token and apply the refresh-and-retry rule. */
   authenticated?: boolean;
+  /**
+   * Send exactly this access token, without the session's token or the refresh-and-retry rule
+   * (the session verifies a freshly rotated token before adopting it). Never stored.
+   */
+  bearer?: string;
 }
 
 const API_BASE = "/api/v1";
@@ -91,8 +96,8 @@ export async function apiRequest<T extends z.ZodType>(
   options: RequestOptions<T>,
 ): Promise<z.infer<T>> {
   const authenticated = options.authenticated ?? true;
-  if (!authenticated) {
-    const response = await send(path, options, null);
+  if (!authenticated || options.bearer) {
+    const response = await send(path, options, options.bearer ?? null);
     if (!response.ok) throw await apiErrorFromResponse(response);
     return parse(path, response, options.schema);
   }

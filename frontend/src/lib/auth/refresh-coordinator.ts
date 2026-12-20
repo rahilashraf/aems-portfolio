@@ -49,3 +49,15 @@ function browserLocks(): LockManagerLike | null {
   const locks = navigator.locks;
   return { request: (name, callback) => locks.request(name, callback) };
 }
+
+/**
+ * Run `operation` under the cross-tab refresh lock. Sign-in uses it so that a new session's
+ * refresh cookie is never overwritten by a rotation of the previous session that another tab
+ * started earlier and that completes afterwards (R1b cross-tab identity).
+ */
+export function withRefreshLock<T>(
+  operation: () => Promise<T>,
+  locks: LockManagerLike | null = browserLocks(),
+): Promise<T> {
+  return locks ? locks.request(REFRESH_LOCK, operation) : operation();
+}

@@ -26,6 +26,18 @@ export function getCurrentUser(signal?: AbortSignal) {
   return apiRequest("/auth/me/", { schema: userSchema, ...(signal ? { signal } : {}) });
 }
 
+/**
+ * The user a specific access token belongs to, as the API reports it (`GET /auth/me/` with that
+ * token only). The session uses it to verify a rotated token before adopting it.
+ */
+export function getTokenUser(accessToken: string, signal?: AbortSignal) {
+  return apiRequest("/auth/me/", {
+    schema: userSchema,
+    bearer: accessToken,
+    ...(signal ? { signal } : {}),
+  });
+}
+
 export function listMyOrganizations(page: number, pageSize: number, signal?: AbortSignal) {
   const query = new URLSearchParams({ page: String(page), page_size: String(pageSize) });
   return apiRequest(`/organizations/?${query}`, {

@@ -241,6 +241,8 @@ describe("R1b: sign-out reasons, destinations and token adoption", () => {
     expect(signedOutDestination("expired", "/o/abc")).toBe("/signed-out?next=%2Fo%2Fabc");
     expect(signedOutDestination("missing", "/")).toBe("/signed-out");
     expect(signedOutDestination("missing", "//evil.example")).toBe("/signed-out");
+    // The page belonged to the previous user of this browser's session: no return to it.
+    expect(signedOutDestination("switched", "/o/abc")).toBe("/signed-out");
   });
 
   it("adopts a token for the live session only", async () => {

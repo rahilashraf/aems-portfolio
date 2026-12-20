@@ -12,7 +12,8 @@ import {
   type ReactNode,
 } from "react";
 
-import { getCurrentUser } from "@/lib/api/endpoints";
+import { getCurrentUser, getTokenUser } from "@/lib/api/endpoints";
+import { ApiError } from "@/lib/api/errors";
 import { setAuthBridge } from "@/lib/api/http";
 import { createQueryClient, queryKeys } from "@/lib/api/query";
 import { type TokenResponse, type User } from "@/lib/api/schemas";
@@ -48,11 +49,20 @@ import { RENEW_BEFORE_EXPIRY_MS, tokenStore } from "./token-store";
  * tab's state dropped and the other tabs told. If the server cannot be reached the user stays
  * signed in and is told so, rather than leaving a live session behind a signed-out screen.
  *
+ * Identity binding (R1b): a tab is bound to the user its bootstrap loaded. The browser has one
+ * refresh cookie for every tab, so signing in as another user in one tab hands the other tabs that
+ * user's cookie. Every later rotation is therefore verified with the server before its token is
+ * adopted: the new token's user (`GET /auth/me/` with that token) must be the bound user. If it is
+ * not, the token is discarded and the tab drops the previous user's token, cached data and
+ * organization hint and leaves for /signed-out: it never silently becomes the other user, and
+ * the other user's session is left alone (nothing is announced or revoked).
+ *
  * `reason` on the unauthenticated state: "signed-out" (deliberate, here or in another tab),
- * "expired" (ended, revoked or rejected) or "missing" (no session when the page loaded). The gate
- * offers to return to the current page only when the user did not sign out deliberately.
+ * "expired" (ended, revoked or rejected), "missing" (no session when the page loaded) or
+ * "switched" (the browser's session now belongs to another user). The gate offers to return to
+ * the current page only when the session expired or was missing.
  */
-export type UnauthenticatedReason = SessionEndReason | "missing";
+export type UnauthenticatedReason = SessionEndReason | "missing" | "switched";
 
 export type SessionState =
   | { status: "bootstrapping" }
@@ -104,6 +114,10 @@ export function SessionProvider({
   const ended = useRef(false);
   /** True until the first refresh of a bootstrap settles. */
   const bootstrapping = useRef(true);
+  /** The user this tab's session is bound to (set by bootstrap); null until then. */
+  const boundUser = useRef<string | null>(null);
+  /** This tab's refresh, rotation and verification together (single-flight per generation). */
+  const pending = useRef<{ epoch: number; promise: Promise<string | null> } | null>(null);
 
   const clearTimer = useCallback(() => {
     if (timer.current) clearTimeout(timer.current);
@@ -152,8 +166,13 @@ export function SessionProvider({
     [clearTimer],
   );
 
-  const refresh = useCallback(async (): Promise<string | null> => {
-    if (ended.current) return null; // an ended session is never revived by a refresh
+  /** The browser's session belongs to another user now: leave without adopting or announcing. */
+  const switched = useCallback(() => {
+    forgetOrganization();
+    drop("switched");
+  }, [drop]);
+
+  const rotate = useCallback(async (): Promise<string | null> => {
     const epoch = tokenStore.epoch();
     const result = await coordinator().refresh(epoch);
     // The session ended or restarted while rotating: the result belongs to the old generation.
@@ -169,10 +188,43 @@ export function SessionProvider({
       }
       return null;
     }
+    const expected = boundUser.current;
+    if (expected !== null) {
+      // Verified by the server, not read from the token: whose session did the cookie rotate?
+      let owner: string;
+      try {
+        owner = (await getTokenUser(result.access_token)).id;
+      } catch (error) {
+        if (tokenStore.epoch() !== epoch) return null;
+        // A token the API rejects at once: the session is over. Anything else (network, 5xx)
+        // leaves the session as it is; the token is not adopted and the caller sees the error.
+        if (error instanceof ApiError && error.status === 401) {
+          end();
+          return null;
+        }
+        throw error;
+      }
+      if (tokenStore.epoch() !== epoch) return null;
+      if (owner !== expected) {
+        switched();
+        return null;
+      }
+    }
     const token = tokenStore.set(result.access_token, result.expires_in);
     scheduleRenewal(token.renewAt);
     return token.value;
-  }, [drop, end, scheduleRenewal]);
+  }, [drop, end, switched, scheduleRenewal]);
+
+  const refresh = useCallback((): Promise<string | null> => {
+    if (ended.current) return Promise.resolve(null); // an ended session is never revived
+    const epoch = tokenStore.epoch();
+    if (pending.current?.epoch === epoch) return pending.current.promise;
+    const promise = rotate().finally(() => {
+      if (pending.current?.promise === promise) pending.current = null;
+    });
+    pending.current = { epoch, promise };
+    return promise;
+  }, [rotate]);
 
   useEffect(() => {
     refreshRef.current = refresh;
@@ -238,6 +290,7 @@ export function SessionProvider({
   useEffect(() => {
     ended.current = false;
     bootstrapping.current = true;
+    boundUser.current = null;
     const epoch = tokenStore.invalidate();
     const stale = () => tokenStore.epoch() !== epoch;
     void (async () => {
@@ -248,6 +301,7 @@ export function SessionProvider({
         if (!token || stale()) return;
         const user = await getCurrentUser();
         if (stale()) return;
+        boundUser.current = user.id;
         queryClient.setQueryData(queryKeys.currentUser(), user);
         setState({ status: "authenticated", user });
       } catch (error) {
