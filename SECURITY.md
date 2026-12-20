@@ -114,6 +114,10 @@ enforced in the backend and, where possible, again in the database.
     (`/auth/me/` with the new token) before it is adopted. If another user has since signed in
     in this browser, the tab discards the token, drops the previous user's cached data and
     organization hint, and requires sign-in. It never switches identity silently.
+  - The CSRF bootstrap (`GET /auth/csrf/`) returns Django's masked token as well as setting the
+    cookie, so the client never depends on reading a just-set cookie (WebKit delay). The
+    double-submit and Origin/Referer checks are unchanged; the response is `no-store`; the token
+    is kept only in memory, never logged, and is not a credential.
   - Sign-out revokes on the server (refresh cookie + CSRF) before any tab drops its state;
     failure keeps the user signed in and says so.
   - The reset `uid` and token are read from the URL fragment, removed from the address bar,

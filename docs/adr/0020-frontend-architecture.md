@@ -295,6 +295,14 @@ Also verified:
 
 **Refresh** (`refresh.ts`):
 - `POST /auth/token/refresh/` with the double-submit `X-CSRFToken`. If the cookie is missing, `GET /auth/csrf/` runs first.
+  - **R1b correction:** the client uses the `csrf_token` returned by `GET /auth/csrf/` directly,
+    held in memory for that call only. WebKit exposed the new cookie to `document.cookie` only
+    after a delay, so the first refresh after an API sign-in or first visit was sometimes sent
+    without the header (403 "CSRF token missing."; CI webkit-desktop).
+  - Bootstraps are single-flight in a tab and serialised across tabs (Web Lock `aems-csrf`,
+    re-checking the cookie inside the lock). Two first-visit bootstraps in flight at once would
+    each create a different secret, and the token of the one whose cookie lost would be refused.
+  - When the cookie is readable it is used as before. Logout uses the same path.
 - **401** means the session ended.
 - **Other failures**, network errors and contract errors are thrown. They do not prove the session ended.
 

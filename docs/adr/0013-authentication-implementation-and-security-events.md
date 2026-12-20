@@ -65,6 +65,12 @@ did not fix. It also exposed a dependency on audit persistence, which is schedul
 - **Enforced on refresh**, and on logout when the refresh cookie is present, using Django's
   `CsrfViewMiddleware` checks: `X-CSRFToken` must match the cookie, and Origin/Referer must match.
 - **`GET /api/v1/auth/csrf/`** issues the `csrftoken` cookie (readable, `SameSite=Strict`).
+  - Since R1b it also returns `csrf_token`: Django's masked `get_token()` value for the same
+    secret, never the secret itself. The response is `Cache-Control: no-store`.
+  - The token only satisfies the unchanged double-submit check together with its cookie. It
+    authenticates nothing and is never logged.
+  - Reason: WebKit exposes a newly set cookie to `document.cookie` only after a delay, so clients
+    reading it back at once sent no header (403 "CSRF token missing.").
 - **Login is not CSRF-checked.** It sets no state an attacker can exploit, and login CSRF is
   mitigated because the endpoint accepts only `application/json`: cross-site forms get 415, and
   cross-origin JSON needs a CORS preflight that only allowlisted origins pass.
