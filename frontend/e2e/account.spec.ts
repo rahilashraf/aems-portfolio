@@ -303,7 +303,7 @@ test.describe("cross-tab identity", () => {
     expect((await renewal).status()).toBe(200);
 
     // Tab A leaves for the signed-out page (no return to X's page), showing nothing of X or Y.
-    await expect(page).toHaveURL("/signed-out");
+    await expect(page).toHaveURL("/signed-out?reason=switched");
     await expect(page.getByRole("heading", { level: 1, name: "You're signed out" })).toBeVisible();
     await expect(page.getByText("Lakeside University")).toHaveCount(0);
     await expect(page.getByText("Northwind Academy")).toHaveCount(0);
@@ -401,6 +401,150 @@ test.describe("cross-tab identity", () => {
     await expectOverview(tabB, "Northwind Academy");
     await expect(tabB.getByText("Lakeside University")).toHaveCount(0);
   });
+});
+
+test.describe("simultaneous sign-ins (L7)", () => {
+  // Two tabs of one browser sign in as different users at about the same time. The browser has
+  // one refresh cookie, so the later sign-in owns it. The tab whose sign-in finished first must
+  // not then restore the other user's session as if it were its own.
+  //
+  // Deterministic order: the first tab's sign-in completes (its login response sets its cookie),
+  // but its move to the signed-in page is held at the network until the second tab's sign-in has
+  // completed and that tab shows its organization. Only then does the first tab restore its
+  // session, from the cookie the second sign-in left. Nothing is mocked: real logins, real cookie,
+  // real refresh and /auth/me/.
+  for (const order of ["X first, then Y", "Y first, then X"] as const) {
+    test(`the tab whose sign-in lost the shared cookie refuses the other account (${order})`, async ({
+      context,
+      page,
+      accounts,
+    }) => {
+      const lakeside = {
+        account: accounts.solo,
+        path: lakesidePath(),
+        name: "Lakeside University",
+      };
+      const northwind = {
+        account: accounts.viewer,
+        path: `/o/${seed().organizations.northwind.id}`,
+        name: "Northwind Academy",
+      };
+      const tabB = await context.newPage();
+      // X signs in in tab A, Y in tab B. `first` finishes first and therefore loses the cookie.
+      const tabs = { X: { page, ...lakeside }, Y: { page: tabB, ...northwind } };
+      const [first, second] = order === "X first, then Y" ? [tabs.X, tabs.Y] : [tabs.Y, tabs.X];
+
+      // Everything the first tab displays from now on, and every request it makes after its
+      // sign-in, to prove nothing of the second account reaches it.
+      await first.page.addInitScript(
+        (names: string[]) => {
+          const seen = new Set<string>();
+          (window as unknown as { __seen: Set<string> }).__seen = seen;
+          new MutationObserver(() => {
+            const text = document.body?.innerText ?? "";
+            for (const name of names) if (text.includes(name)) seen.add(name);
+          }).observe(document, { childList: true, subtree: true, characterData: true });
+        },
+        [second.account.fullName, second.name],
+      );
+      const requestsOfFirst: string[] = [];
+      first.page.on("request", (request) => {
+        const path = new URL(request.url()).pathname;
+        if (path.startsWith("/api/v1/")) requestsOfFirst.push(`${request.method()} ${path}`);
+      });
+      const logouts: string[] = [];
+      for (const tab of [page, tabB]) {
+        tab.on("request", (request) => {
+          if (request.url().endsWith("/api/v1/auth/logout/")) logouts.push(request.url());
+        });
+      }
+
+      // Hold the first tab's move to its signed-in page (document or router payload).
+      let held!: () => void;
+      const reachedPage = new Promise<void>((resolve) => {
+        held = resolve;
+      });
+      let release!: () => void;
+      const released = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      await first.page.route(
+        (url) => url.pathname === first.path,
+        async (route) => {
+          held();
+          await released;
+          await route.continue();
+        },
+      );
+
+      await first.page.goto(`/sign-in?${new URLSearchParams({ next: first.path })}`);
+      await second.page.goto(`/sign-in?${new URLSearchParams({ next: second.path })}`);
+      const firstLogin = first.page.waitForResponse((r) => r.url().endsWith("/api/v1/auth/login/"));
+      await signInWithForm(first.page, first.account, "");
+      expect((await firstLogin).status()).toBe(200);
+      await reachedPage;
+      const requestsBefore = requestsOfFirst.length;
+
+      const secondLogin = second.page.waitForResponse((r) =>
+        r.url().endsWith("/api/v1/auth/login/"),
+      );
+      await signInWithForm(second.page, second.account, "");
+      expect((await secondLogin).status()).toBe(200);
+      await expect(second.page).toHaveURL(second.path);
+      await expectOverview(second.page, second.name);
+      // The shared cookie is now the second sign-in's.
+      expect((await context.cookies()).some((cookie) => cookie.name === "aems_refresh")).toBe(true);
+
+      // The first tab restores its session now, from the second account's cookie.
+      const identified = first.page.waitForResponse(
+        (r) => r.url().endsWith("/api/v1/auth/me/") && r.request().method() === "GET",
+      );
+      release();
+      const identity = await identified;
+      expect(identity.status()).toBe(200);
+      // The race really happened: the cookie restored the second account in the first tab.
+      expect(((await identity.json()) as { full_name: string }).full_name).toBe(
+        second.account.fullName,
+      );
+
+      // The first tab refuses it and says why, without naming either account.
+      await expect(first.page).toHaveURL("/signed-out?reason=switched");
+      await expect(
+        first.page.getByRole("heading", { level: 1, name: "You're signed out" }),
+      ).toBeVisible();
+      await expect(first.page.getByText(/Another account signed in to AEMS/)).toBeVisible();
+      // Nothing of the second account was ever shown, and no protected data was requested: only
+      // the session restore and the identity check.
+      expect(
+        await first.page.evaluate(() => [...(window as unknown as { __seen: Set<string> }).__seen]),
+      ).toEqual([]);
+      expect(
+        requestsOfFirst
+          .slice(requestsBefore)
+          .filter((r) => !/\/auth\/(csrf|token\/refresh|me)\/$/.test(r)),
+      ).toEqual([]);
+      expect(
+        await first.page.evaluate(() => window.localStorage.getItem("aems.lastOrganization")),
+      ).toBe(null);
+
+      // The second account is untouched: nothing was revoked, and its tab works, also reloaded.
+      expect(logouts).toEqual([]);
+      await expectOverview(second.page, second.name);
+      await second.page.reload();
+      await expectOverview(second.page, second.name);
+
+      // The first user can sign in again, deliberately, and gets their own account.
+      await first.page.unroute((url) => url.pathname === first.path);
+      await expect(first.page.getByRole("link", { name: "Sign in" })).toBeVisible();
+      await signInWithForm(
+        first.page,
+        first.account,
+        `/sign-in?${new URLSearchParams({ next: first.path })}`,
+      );
+      await expect(first.page).toHaveURL(first.path);
+      await expectOverview(first.page, first.name);
+    });
+  }
 });
 
 test.describe("password reset", () => {
