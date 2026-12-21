@@ -15,6 +15,7 @@ import { Button } from "@/components/ui/button";
 import { login } from "@/lib/api/endpoints";
 import { ApiError } from "@/lib/api/errors";
 import { splitFieldErrors } from "@/lib/api/form-errors";
+import { clearExpectedSignIn, expectSignIn } from "@/lib/auth/expected-sign-in";
 import { sameOriginDestination } from "@/lib/auth/redirect";
 import { withRefreshLock } from "@/lib/auth/refresh-coordinator";
 import { formatWait, useRetryCountdown } from "@/lib/hooks/use-retry-countdown";
@@ -38,7 +39,8 @@ export const INVALID_CREDENTIALS_MESSAGE = "The email address or password is inc
 
 /**
  * Sign-in (R1b). On success Django sets the HttpOnly refresh cookie; the response's access token
- * is deliberately not kept, and the signed-in pages restore the session from the cookie. `next`
+ * is deliberately not kept, and the signed-in pages restore the session from the cookie. Only the
+ * signed-in user's id is kept, in memory, so that restore can refuse another user's session. `next`
  * has already been validated by `safeNextPath`.
  */
 export function SignInForm({ next }: { next: string }) {
@@ -54,10 +56,16 @@ export function SignInForm({ next }: { next: string }) {
 
   const onSubmit = form.handleSubmit(async (values) => {
     setFailure(null);
+    clearExpectedSignIn();
     try {
       // Under the refresh lock: another tab's rotation of an older session cannot complete after
       // this sign-in and put that session's cookie back.
-      await withRefreshLock(() => login({ email: values.email.trim(), password: values.password }));
+      const response = await withRefreshLock(() =>
+        login({ email: values.email.trim(), password: values.password }),
+      );
+      // The signed-in pages restore the session from the shared cookie, which another tab may
+      // replace first: they must find this user there, or refuse the session (L7).
+      expectSignIn(response.user.id);
       setSucceeded(true);
       // Re-checked against the live origin at the point of use (defence in depth).
       router.replace(sameOriginDestination(next, window.location.origin));

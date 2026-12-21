@@ -8,7 +8,7 @@ import { QueryClient } from "@tanstack/react-query";
 import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { http, HttpResponse } from "msw";
-import { useState } from "react";
+import { StrictMode, useState } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 
@@ -19,6 +19,7 @@ import { LAST_ORGANIZATION_KEY } from "@/lib/org/last-organization";
 import { ORG_A, USER } from "@/test/fixtures";
 import { problem, refreshHandler, setCsrfCookie, setupApiServer } from "@/test/api";
 
+import { clearExpectedSignIn, expectedSignIn, expectSignIn } from "./expected-sign-in";
 import { SessionProvider, useSession } from "./session";
 import { SESSION_CHANNEL } from "./session-channel";
 import { tokenStore } from "./token-store";
@@ -181,6 +182,7 @@ async function settle() {
 
 beforeEach(() => {
   router.replace.mockReset();
+  clearExpectedSignIn();
   tokenStore.clear();
   window.localStorage.clear();
   setCsrfCookie();
@@ -236,7 +238,7 @@ describe("session identity binding (R1b cross-tab identity)", () => {
     await signedInAsX(queryClient);
 
     await userEvent.click(screen.getByRole("button", { name: "Load" }));
-    await waitFor(() => expect(router.replace).toHaveBeenCalledWith("/signed-out"));
+    await waitFor(() => expect(router.replace).toHaveBeenCalledWith("/signed-out?reason=switched"));
     await waitFor(() => expect(screen.getByTestId("result")).toHaveTextContent(/^error:/));
     await settle();
 
@@ -493,5 +495,197 @@ describe("sign-out with a shared refresh cookie (M1)", () => {
     expect(queryClient.getQueryData(["organizations", "membership", ORG_A])).toBeDefined();
     expect(otherTabs.messages).toEqual([]);
     otherTabs.close();
+  });
+});
+
+/** Counts every render of the protected content, so a test can prove it never appeared. */
+const protectedRender = vi.fn();
+function ProtectedContent() {
+  protectedRender();
+  return <p>application</p>;
+}
+
+function renderAfterSignIn(queryClient = new QueryClient(), strict = false) {
+  protectedRender.mockClear();
+  const tree = (
+    <SessionProvider queryClient={queryClient}>
+      <Probe />
+      <SessionGate>
+        <ProtectedContent />
+      </SessionGate>
+    </SessionProvider>
+  );
+  const view = render(strict ? <StrictMode>{tree}</StrictMode> : tree);
+  return { queryClient, view };
+}
+
+describe("the session restored right after a sign-in in this tab (L7)", () => {
+  it("is published when it belongs to the user who signed in", async () => {
+    expectSignIn(USER.id);
+    const refresh = refreshHandler(["x-1"]);
+    const me = meEndpoint();
+    server.use(refresh.handler, me.handler);
+    renderAfterSignIn();
+
+    await waitFor(() =>
+      expect(screen.getByTestId("status")).toHaveTextContent("authenticated:Ada Lovelace"),
+    );
+    expect(screen.getByText("application")).toBeInTheDocument();
+    expect(me.seen).toEqual(["x-1"]);
+    expect(expectedSignIn()).toBeNull(); // used up
+    expect(router.replace).not.toHaveBeenCalled();
+  });
+
+  it("is refused when another account's sign-in replaced the cookie first", async () => {
+    // X signed in in this tab; Y then signed in in another tab, so the cookie restores Y.
+    expectSignIn(USER.id);
+    const refresh = refreshHandler(["y-1"]);
+    const me = meEndpoint();
+    const data = dataEndpoint();
+    const logout = logoutEndpoint();
+    server.use(refresh.handler, me.handler, data.handler, logout.handler);
+    window.localStorage.setItem(LAST_ORGANIZATION_KEY, ORG_A);
+    const otherTabs = listenToOtherTabs();
+    const { queryClient } = renderAfterSignIn();
+
+    await waitFor(() => expect(router.replace).toHaveBeenCalledWith("/signed-out?reason=switched"));
+    await settle();
+    expect(screen.getByTestId("status")).toHaveTextContent(/^unauthenticated:switched$/);
+    // Y's session was only identified, never published, shown or cached here.
+    expect(protectedRender).not.toHaveBeenCalled();
+    expect(screen.queryByText(/Grace Hopper/)).not.toBeInTheDocument();
+    expect(me.seen).toEqual(["y-1"]);
+    expect(data.seen).toEqual([]);
+    expect(queryClient.getQueryCache().getAll()).toHaveLength(0);
+    expect(tokenStore.get()).toBeNull();
+    expect(window.localStorage.getItem(LAST_ORGANIZATION_KEY)).toBeNull();
+    // Y's session goes on in Y's tabs: nothing revoked, nothing announced.
+    expect(logout.calls.count).toBe(0);
+    expect(otherTabs.messages).toEqual([]);
+    expect(expectedSignIn()).toBeNull();
+    // The refused tab makes no further refresh.
+    await userEvent.click(screen.getByRole("button", { name: "Load" }));
+    await settle();
+    expect(refresh.calls.count).toBe(1);
+    otherTabs.close();
+  });
+
+  it("shows nothing protected while the identity is being checked", async () => {
+    expectSignIn(USER.id);
+    const refresh = refreshHandler(["y-1"]);
+    const me = meEndpoint();
+    server.use(refresh.handler, me.handler);
+    const release = me.holdNext();
+    renderAfterSignIn();
+
+    await waitFor(() => expect(me.seen).toEqual(["y-1"]));
+    expect(screen.getByTestId("status")).toHaveTextContent(/^bootstrapping$/);
+    expect(screen.getByText("Restoring your session")).toBeInTheDocument();
+    expect(protectedRender).not.toHaveBeenCalled();
+    release();
+    await waitFor(() =>
+      expect(screen.getByTestId("status")).toHaveTextContent(/^unauthenticated:switched$/),
+    );
+    expect(protectedRender).not.toHaveBeenCalled();
+  });
+
+  it("restores an ordinary session (no sign-in in this tab) as before", async () => {
+    const refresh = refreshHandler(["y-1"]);
+    const me = meEndpoint();
+    server.use(refresh.handler, me.handler);
+    renderAfterSignIn();
+
+    await waitFor(() =>
+      expect(screen.getByTestId("status")).toHaveTextContent("authenticated:Grace Hopper"),
+    );
+    expect(router.replace).not.toHaveBeenCalled();
+  });
+
+  it("survives the bootstrap React runs twice (StrictMode) and still refuses another account", async () => {
+    expectSignIn(USER.id);
+    const refresh = refreshHandler(["y-1", "y-2"]);
+    const me = meEndpoint();
+    server.use(refresh.handler, me.handler);
+    renderAfterSignIn(new QueryClient(), true);
+
+    await waitFor(() =>
+      expect(screen.getByTestId("status")).toHaveTextContent(/^unauthenticated:switched$/),
+    );
+    expect(protectedRender).not.toHaveBeenCalled();
+    expect(expectedSignIn()).toBeNull();
+  });
+
+  it("keeps the expectation when the provider unmounts before the check, for the next mount", async () => {
+    expectSignIn(USER.id);
+    const refresh = refreshHandler(["y-1", "y-2"]);
+    const me = meEndpoint();
+    server.use(refresh.handler, me.handler);
+    const release = me.holdNext();
+    const { view } = renderAfterSignIn();
+    await waitFor(() => expect(me.seen).toEqual(["y-1"]));
+    view.unmount();
+    release();
+    await settle();
+    expect(expectedSignIn()).toBe(USER.id);
+
+    // Mounted again (navigation back into the signed-in pages): still refused.
+    renderAfterSignIn();
+    await waitFor(() =>
+      expect(screen.getByTestId("status")).toHaveTextContent(/^unauthenticated:switched$/),
+    );
+    expect(protectedRender).not.toHaveBeenCalled();
+  });
+
+  it("keeps the expectation through a failed check, so a retry still refuses another account", async () => {
+    expectSignIn(USER.id);
+    const refresh = refreshHandler(["y-1", "y-2"]);
+    let fail = true;
+    const me = meEndpoint();
+    server.use(
+      refresh.handler,
+      http.get("/api/v1/auth/me/", () => (fail ? HttpResponse.error() : undefined)),
+      me.handler,
+    );
+    renderAfterSignIn();
+    await waitFor(() => expect(screen.getByText("AEMS is unavailable")).toBeInTheDocument());
+    expect(expectedSignIn()).toBe(USER.id);
+    expect(protectedRender).not.toHaveBeenCalled();
+
+    fail = false;
+    await userEvent.click(screen.getByRole("button", { name: /try again/i }));
+    await waitFor(() =>
+      expect(screen.getByTestId("status")).toHaveTextContent(/^unauthenticated:switched$/),
+    );
+    expect(protectedRender).not.toHaveBeenCalled();
+    expect(expectedSignIn()).toBeNull();
+  });
+
+  it("uses the expectation up when there is no session at all", async () => {
+    expectSignIn(USER.id);
+    const refresh = refreshHandler([""]);
+    server.use(refresh.handler);
+    renderAfterSignIn();
+    await waitFor(() =>
+      expect(screen.getByTestId("status")).toHaveTextContent(/^unauthenticated:missing$/),
+    );
+    expect(expectedSignIn()).toBeNull();
+    expect(protectedRender).not.toHaveBeenCalled();
+  });
+
+  it("a later renewal of the accepted session is still verified against the same user", async () => {
+    expectSignIn(USER.id);
+    const refresh = refreshHandler(["x-1", "y-1"]);
+    const me = meEndpoint();
+    const data = dataEndpoint();
+    server.use(refresh.handler, me.handler, data.handler);
+    renderAfterSignIn();
+    await waitFor(() =>
+      expect(screen.getByTestId("status")).toHaveTextContent("authenticated:Ada Lovelace"),
+    );
+    await userEvent.click(screen.getByRole("button", { name: "Load" }));
+    await waitFor(() =>
+      expect(screen.getByTestId("status")).toHaveTextContent(/^unauthenticated:switched$/),
+    );
+    expect(me.seen).toEqual(["x-1", "y-1"]);
   });
 });

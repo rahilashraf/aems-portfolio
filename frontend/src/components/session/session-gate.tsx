@@ -14,13 +14,13 @@ export const SIGNED_OUT_PATH = "/signed-out";
 /**
  * Where an unauthenticated tab goes: /signed-out, carrying the page it was on (`?next=`) so that
  * signing in returns there, unless the user signed out deliberately or the browser's session now
- * belongs to another account (that page was the previous user's). The path is validated again
- * wherever it is read (`safeNextPath`).
+ * belongs to another account (that page was the previous user's; the page then says why, with
+ * `reason=switched` and nothing about either account). The path is validated again wherever it is
+ * read (`safeNextPath`).
  */
 export function signedOutDestination(reason: UnauthenticatedReason, currentPath: string): string {
-  return reason === "signed-out" || reason === "switched"
-    ? SIGNED_OUT_PATH
-    : withNext(SIGNED_OUT_PATH, currentPath);
+  if (reason === "switched") return `${SIGNED_OUT_PATH}?reason=switched`;
+  return reason === "signed-out" ? SIGNED_OUT_PATH : withNext(SIGNED_OUT_PATH, currentPath);
 }
 
 /**

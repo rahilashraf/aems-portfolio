@@ -4,6 +4,7 @@ import { http, HttpResponse } from "msw";
 import { StrictMode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { clearExpectedSignIn, expectedSignIn, expectSignIn } from "@/lib/auth/expected-sign-in";
 import { SESSION_CHANNEL } from "@/lib/auth/session-channel";
 import { axeViolations } from "@/test/axe";
 import { problem, setupApiServer } from "@/test/api";
@@ -22,7 +23,10 @@ const PASSWORD = "correct horse battery staple"; // pragma: allowlist secret
 const GENERIC_RESET =
   "If an account exists for that email address, a password reset link will be sent to it.";
 
-beforeEach(() => router.replace.mockReset());
+beforeEach(() => {
+  router.replace.mockReset();
+  clearExpectedSignIn();
+});
 afterEach(() => window.history.replaceState(null, "", "/"));
 
 async function fillSignIn(email = USER.email, password = PASSWORD) {
@@ -101,6 +105,40 @@ describe("SignInForm", () => {
     expect(JSON.stringify({ ...window.localStorage, ...window.sessionStorage })).not.toContain(
       "login-token",
     );
+  });
+
+  it("expects the session to belong to the user the server signed in, from its response (L7)", async () => {
+    // The typed address is not the identity: the server's answer is, whatever was typed.
+    const signedIn = { ...USER, id: "6a1b2c3d-4e5f-4a7b-8c9d-0e1f2a3b4c5d" };
+    server.use(
+      http.post("/api/v1/auth/login/", () =>
+        HttpResponse.json({ access_token: "login-token", expires_in: 600, user: signedIn }),
+      ),
+    );
+    renderWithProviders(<SignInForm next="/" />);
+    await fillSignIn("SOMEONE@example.org");
+    await waitFor(() => expect(router.replace).toHaveBeenCalledWith("/"));
+    expect(expectedSignIn()).toBe(signedIn.id);
+    // Memory only: nothing about the account is stored or put in the destination.
+    expect(JSON.stringify({ ...window.localStorage, ...window.sessionStorage })).not.toContain(
+      signedIn.id,
+    );
+    expect(document.cookie).not.toContain(signedIn.id);
+    expect(String(router.replace.mock.calls[0]?.[0])).not.toContain(signedIn.id);
+  });
+
+  it("leaves no expectation from an earlier sign-in after a failed attempt (L7)", async () => {
+    expectSignIn(USER.id); // an earlier sign-in in this tab
+    server.use(
+      http.post("/api/v1/auth/login/", () =>
+        problem(401, "invalid_credentials", { detail: "Invalid email or password." }),
+      ),
+    );
+    renderWithProviders(<SignInForm next="/" />);
+    await fillSignIn();
+    expect(await screen.findByRole("alert")).toHaveTextContent(INVALID_CREDENTIALS_MESSAGE);
+    expect(expectedSignIn()).toBeNull();
+    expect(router.replace).not.toHaveBeenCalled();
   });
 
   it("answers wrong credentials with one generic message and clears the password", async () => {

@@ -19,6 +19,7 @@ import { createQueryClient, queryKeys } from "@/lib/api/query";
 import { type TokenResponse, type User } from "@/lib/api/schemas";
 import { forgetOrganization } from "@/lib/org/last-organization";
 
+import { expectedSignIn, settleExpectedSignIn } from "./expected-sign-in";
 import { signOutSession, type SignOutScope } from "./logout";
 import { rotateRefreshToken } from "./refresh";
 import {
@@ -64,6 +65,13 @@ import { RENEW_BEFORE_EXPIRY_MS, tokenStore } from "./token-store";
  * not, the token is discarded and the tab drops the previous user's token, cached data and
  * organization hint and leaves for /signed-out: it never silently becomes the other user, and
  * the other user's session is left alone (nothing is announced or revoked).
+ *
+ * Expected sign-in (R1b correction L7): the bootstrap right after a sign-in in this tab restores
+ * the session from the same shared cookie, which another tab's later sign-in may already have
+ * replaced. The sign-in leaves the user id the server returned (`expected-sign-in`, memory only);
+ * the bootstrap compares the restored user with it before the session is published, and refuses
+ * another user's session the same way (reason "switched"). An ordinary restore (reload, new tab)
+ * has no expectation and binds to the cookie's user as before.
  *
  * `reason` on the unauthenticated state: "signed-out" (deliberate, here or in another tab),
  * "expired" (ended, revoked or rejected), "missing" (no session when the page loaded) or
@@ -326,31 +334,56 @@ export function SessionProvider({
     boundUser.current = null;
     const epoch = tokenStore.invalidate();
     const stale = () => tokenStore.epoch() !== epoch;
+    // The user this tab has just signed in as, if it has (L7); null for an ordinary restore.
+    const expected = expectedSignIn();
+    let unmounted = false;
+    // Once this bootstrap has an answer (session established, refused or ended), the expectation
+    // is used up. An unmounted bootstrap (StrictMode replay, navigation) leaves it for the next one,
+    // and so does a failure the user can retry.
+    const settle = () => {
+      if (!unmounted) settleExpectedSignIn(expected);
+    };
     void (async () => {
       try {
         const token = await refresh().finally(() => {
           if (!stale()) bootstrapping.current = false;
         });
-        if (!token || stale()) return;
+        if (!token || stale()) {
+          settle();
+          return;
+        }
         const user = await getCurrentUser();
-        if (stale()) return;
+        if (stale()) {
+          settle();
+          return;
+        }
+        settle();
+        if (expected !== null && user.id !== expected) {
+          // Another account signed in in this browser after this tab's sign-in, and the shared
+          // cookie is now theirs. Their session is not this tab's: refuse it before anything is
+          // shown or cached, revoke nothing and announce nothing (it goes on in their tabs).
+          switched();
+          return;
+        }
         boundUser.current = user.id;
         queryClient.setQueryData(queryKeys.currentUser(), user);
         setState({ status: "authenticated", user });
       } catch (error) {
         // Network, server or contract failure: the session may still be valid, so offer a retry
         // instead of signing the user out. A stale generation reports nothing.
-        if (!stale()) setState({ status: "error", error });
+        if (stale()) settle();
+        else setState({ status: "error", error });
       }
     })();
     return () => {
+      unmounted = true;
       // Unmounted (or bootstrapping again): close this generation without announcing an end.
       if (!stale()) {
         clearTimer();
         tokenStore.invalidate();
       }
     };
-  }, [attempt, refresh, queryClient, clearTimer]);
+  }, [attempt, refresh, queryClient, clearTimer, switched]);
 
   const value = useMemo<SessionContextValue>(
     () => ({
