@@ -566,9 +566,10 @@ version adopted it, so tab A silently became Y with X's page and cached data sti
   answer, not a claim decoded in the browser. Rotation and verification are one single-flight
   operation per tab and generation.
 - On a different user, the token is discarded. The tab drops X's token, every cached query and
-  the last-organization hint, and goes to plain `/signed-out` (reason `switched`, no `next`,
-  since that page was X's). Nothing is announced to other tabs and nothing is revoked, so Y's
-  session in tab B continues. Signing in again is explicit.
+  the last-organization hint, and goes to `/signed-out?reason=switched` (no `next`, since that
+  page was X's), which says that another account signed in in this browser without naming either
+  account. Nothing is announced to other tabs and nothing is revoked, so Y's session in tab B
+  continues. Signing in again is explicit.
 - If the verification fails with a 401, the session ends as for any rejected token. A network
   or server failure adopts nothing and leaves the tab as it was; the caller sees the error.
 - Sign-in runs under the `aems-refresh` Web Lock. A rotation of the previous session that another
@@ -580,6 +581,34 @@ version adopted it, so tab A silently became Y with X's page and cached data sti
   - **Correction (security review M1):** the first version sent the cookie, so the backend
     revoked whichever session the cookie held, Y's, and every tab of Y was signed out. This was
     reproduced against the real backend (the revoked session belonged to Y).
+
+**Simultaneous sign-ins (security review L7).** Invariant: a tab that signed in as X never
+initialises or shows a session of any other user as if it were its own sign-in.
+
+- Root cause: sign-in runs under the refresh lock but keeps no token; the signed-in page restores
+  its session from the cookie afterwards, in a separate step. If tab B signs in as Y between tab
+  A's sign-in as X and tab A's restore, the cookie is Y's and tab A bound itself to Y (it showed
+  Y's identity on X's page; reproduced against the real backend, both orders).
+- Correction: a successful sign-in keeps the user id from the login response (the server's
+  answer for those credentials, never the typed email) in module memory (`expected-sign-in`).
+  Nothing is stored, put in a URL or sent to other tabs, and each attempt clears it first, so a
+  failed attempt leaves none behind. The in-app navigation to the signed-in page mounts a new
+  `SessionProvider` but keeps the module, so the expectation reaches the bootstrap.
+- The bootstrap compares the restored user (`GET /auth/me/`) with it before the session is
+  published: before the gate renders anything, the user is cached or the tab is bound. A
+  different user is refused like a switch: no token, no cached data, no organization hint,
+  `/signed-out?reason=switched`, nothing revoked or announced, so the other account goes on in
+  its tabs. The expectation is used up once a bootstrap settles; one that unmounts first
+  (StrictMode, navigation) or fails with a retryable error keeps it for the next attempt.
+- An ordinary restore (reload, new tab, link) has no expectation and binds to the cookie's user
+  as before, then every rotation is verified as above.
+- Limits: one browser profile has one refresh cookie, so two accounts cannot stay signed in side
+  by side; the later sign-in wins and the other tab must sign in again. A full page load between
+  sign-in and restore (no client-side navigation) loses the in-memory expectation and restores
+  whoever owns the cookie, as any reload does; the tab then shows that account's own identity.
+- Evidence: a real-backend browser test holds the first tab's navigation until the second tab's
+  sign-in has completed, in both orders. It fails on the previous implementation (the first tab
+  stayed on its organization URL as the other account) and passes with the correction.
 
 ### Password reset
 
