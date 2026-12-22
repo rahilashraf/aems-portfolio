@@ -35,7 +35,11 @@ export const tokenResponseSchema = z.object({
   expires_in: z.number().int().positive(),
 });
 
-export const csrfResponseSchema = z.object({ detail: z.string() });
+/** `GET /auth/csrf/`: Django's masked CSRF token (64 alphanumerics) for the X-CSRFToken header. */
+export const csrfResponseSchema = z.object({
+  detail: z.string(),
+  csrf_token: z.string().regex(/^[A-Za-z0-9]{64}$/),
+});
 
 export const userSchema = z.object({
   id: uuid,
@@ -93,6 +97,33 @@ export function pageSchema<T extends z.ZodType>(item: T) {
 
 export const myOrganizationPageSchema = pageSchema(myOrganizationSchema);
 
+/** `POST /auth/login/`: the access token is discarded; the session restores from the cookie. */
+export const loginResponseSchema = tokenResponseSchema.extend({ user: userSchema });
+
+/** Generic acknowledgement (`POST /auth/password/reset/` answers 202 with the same text always). */
+export const detailSchema = z.object({ detail: z.string() });
+
+/**
+ * One of the caller's active sessions (`GET /auth/sessions/`). `user_agent` and `created_ip` are
+ * what the backend recorded at sign-in; the frontend shows them as recorded and derives nothing.
+ */
+export const authSessionSchema = z.object({
+  id: uuid,
+  created_at: dateTime,
+  last_rotated_at: dateTime,
+  expires_at: dateTime,
+  created_ip: z.string().nullable(),
+  user_agent: z.string(),
+  current: z.boolean(),
+});
+
+export const authSessionPageSchema = pageSchema(authSessionSchema);
+
+export const revokedCountSchema = z.object({ revoked: z.number().int().nonnegative() });
+
+/** 204 No Content. */
+export const noContentSchema = z.null();
+
 export type ProblemDetails = z.infer<typeof problemDetailsSchema>;
 export type TokenResponse = z.infer<typeof tokenResponseSchema>;
 export type User = z.infer<typeof userSchema>;
@@ -100,3 +131,6 @@ export type Organization = z.infer<typeof organizationSchema>;
 export type MyOrganization = z.infer<typeof myOrganizationSchema>;
 export type MyOrganizationPage = z.infer<typeof myOrganizationPageSchema>;
 export type OrganizationMembership = z.infer<typeof organizationMembershipSchema>;
+export type LoginResponse = z.infer<typeof loginResponseSchema>;
+export type AuthSession = z.infer<typeof authSessionSchema>;
+export type AuthSessionPage = z.infer<typeof authSessionPageSchema>;

@@ -113,6 +113,24 @@ describe("apiRequest", () => {
     await expect(apiRequest("/me/", { schema })).resolves.toEqual({ ok: true });
   });
 
+  it("sends exactly the given bearer token, without the session or a retry", async () => {
+    const seen: (string | null)[] = [];
+    server.use(
+      http.get("/api/v1/me/", ({ request }) => {
+        seen.push(request.headers.get("authorization"));
+        return request.headers.get("authorization") === "Bearer given-1"
+          ? HttpResponse.json({ ok: true })
+          : HttpResponse.json({}, { status: 401 });
+      }),
+    );
+    // No session bridge is needed, and a 401 is reported as it is (no refresh-and-retry).
+    await expect(apiRequest("/me/", { schema, bearer: "given-1" })).resolves.toEqual({ ok: true });
+    await expect(apiRequest("/me/", { schema, bearer: "other" })).rejects.toMatchObject({
+      status: 401,
+    });
+    expect(seen).toEqual(["Bearer given-1", "Bearer other"]);
+  });
+
   it("refreshes first when no token is held", async () => {
     const auth = bridge({ accessToken: vi.fn(() => null) });
     server.use(

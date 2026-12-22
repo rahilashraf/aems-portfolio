@@ -14,6 +14,7 @@ function installBrowserTestEnvironment() {
       if (name) document.cookie = `${name}=; path=/; max-age=0`;
     });
     window.localStorage.clear();
+    window.sessionStorage.clear();
   });
 
   // jsdom lacks these browser APIs used by Radix UI, next-themes and the sidebar.

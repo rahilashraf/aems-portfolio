@@ -295,6 +295,15 @@ Also verified:
 
 **Refresh** (`refresh.ts`):
 - `POST /auth/token/refresh/` with the double-submit `X-CSRFToken`. If the cookie is missing, `GET /auth/csrf/` runs first.
+  - **R1b correction:** the client uses the `csrf_token` returned by `GET /auth/csrf/` directly,
+    held in memory for that call only. WebKit exposed the new cookie to `document.cookie` only
+    after a delay, so the first refresh after an API sign-in or first visit was sometimes sent
+    without the header (403 "CSRF token missing."; CI webkit-desktop).
+  - Bootstraps are single-flight in a tab and serialised across tabs (Web Lock `aems-csrf`,
+    re-checking the cookie inside the lock). Two first-visit bootstraps in flight at once would
+    each create a different secret, and the token of the one whose cookie lost would be refused.
+  - When the cookie is readable it is used as before. (Sign-out no longer sends the cookie; see
+    "Sign-out and session end".)
 - **401** means the session ended.
 - **Other failures**, network errors and contract errors are thrown. They do not prove the session ended.
 
@@ -459,6 +468,282 @@ These are configuration, not code. Nothing is deployed in Phase 1. Each item mus
 - Any Phase 2 feature.
 - Deployment.
 - The Phase 2 PostgreSQL RLS prerequisite is unchanged (ADR-0003).
+
+## Decision (Part 3: R1b, account UI)
+
+R1b (roadmap R1, authorized under ADR-0021 and ADR-0022) adds the authentication and account
+pages on top of FE-1A and FE-1B without replacing either. It uses no new dependency, no new
+session mechanism and no backend change: every endpoint already existed in
+`docs/api/openapi.yaml` and is now in the frontend contract test.
+
+### Pages and routes
+
+| Route | Access | API |
+|---|---|---|
+| `/sign-in?next=` | public | `POST /auth/login/` |
+| `/signed-out?next=` | public | none; links to sign-in, carrying `next` |
+| `/forgot-password` | public | `POST /auth/password/reset/` (202, same text always) |
+| `/reset-password#uid=…&token=…` | public | `POST /auth/password/reset/confirm/` (204) |
+| `/account/password` | signed in | `POST /auth/password/change/` |
+| `/account/sessions` | signed in | `GET /auth/sessions/?page_size=100`, `POST /auth/sessions/revoke-others/` |
+| account menu → Sign out | signed in | `POST /auth/token/refresh/`, `GET /auth/me/`, `POST /auth/logout/` (bearer only, no cookie) |
+
+The account pages use the organization-less chooser frame with account navigation and a link
+back to `/`. The account menu (sidebar and header) gains Change password, Sessions and Sign out.
+
+### Sign-in
+
+- The form posts JSON; the password is never in a URL, storage or log, and is cleared after a
+  failed attempt.
+- Django sets the HttpOnly refresh cookie. **The login response's access token is not kept**:
+  the signed-in pages restore the session from the cookie through the FE-1B bootstrap, so
+  `SessionProvider` stays the only token holder.
+- Every 401 shows one message ("The email address or password is incorrect."), as the backend
+  returns one 401 for unknown, wrong and inactive accounts.
+- A 429 disables submission for `Retry-After` seconds, with a countdown on the button.
+- `next` is followed only through `safeNextPath`. It accepts a same-origin, rooted path. It refuses:
+  - a scheme or host;
+  - `//` and backslashes, also percent-encoded (`%5c`, `%2f` in the path);
+  - dot segments (`.`, `..`), also percent-encoded (`%2e`), and empty segments;
+  - control characters, also percent-encoded;
+  - `/api/`;
+  - the authentication pages.
+  Anything else goes to `/`. The input is checked before and after URL normalisation, and the
+  sign-in form checks the result once more against the live origin before navigating
+  (`sameOriginDestination`).
+  - **Correction (security review):** the first version checked only the raw input for `//`.
+    WHATWG normalisation turns `/.//evil.test`, `/%2e//evil.test` or `/..//evil.test` into the
+    protocol-relative `//evil.test`, which the browser followed to another origin after a
+    successful sign-in. Dot segments never occur in application links, so they are now refused
+    outright, and the normalised result is validated again.
+
+- **No native submission.** Every credential form renders through `CredentialForm`:
+  `method="post"`, `noValidate`, and a `<fieldset>` that stays disabled until hydration. Before
+  this, the server-rendered form could be submitted natively as a GET (credentials in the URL and
+  history), and values typed before hydration were reset by it (seen as WebKit-only E2E failures
+  in CI). The disabled state lasts only until hydration; the app requires JavaScript anyway.
+
+### Sign-out and session end
+
+- `signOut()` revokes on the server first. Only then does it drop the tab's state, forget the
+  last-organization hint and, if the browser's session ended, broadcast the end. If the server
+  cannot be reached, the user stays signed in and is told so. A live session is never left
+  behind a signed-out screen.
+- **Only sessions verified as this tab's own are revoked** (`signOutSession`, R1b correction M1).
+  The whole sequence runs under the `aems-refresh` Web Lock, after any renewal in flight has
+  finished:
+  1. The cookie is rotated once (`POST /auth/token/refresh/`) and the owner of the new token is
+     asked of the server (`GET /auth/me/` with exactly that token).
+  2. Each revocation is `POST /auth/logout/` with `credentials: "omit"` and that session's access
+     token as bearer. With no cookie in the request, the backend revokes the bearer's own
+     session, the one just verified, and nothing else. A cookie that changes meanwhile cannot be
+     revoked by mistake (no check-then-use gap), and the response's cookie-clearing header is
+     ignored. No CSRF token is needed: no cookie authenticates the request.
+  3. If the cookie belongs to the tab's user, its session is revoked, and the tab's own token is
+     revoked as well when it names another session. One more rotation then gets the 401 that
+     clears the dead cookie. The browser's session has ended: every tab is told (`signed-out`).
+  4. If the cookie belongs to another user (Y signed in elsewhere and this tab has not noticed
+     yet), only the tab's own token is revoked; Y's cookie and tabs are untouched. This tab drops
+     its token, cached queries and organization hint, and goes to `/signed-out` without telling
+     other tabs.
+  5. If the cookie has already ended, the tab's own token is revoked and the end is announced.
+  A failed rotation, verification or revocation (other than a 401 meaning "already ended")
+  revokes nothing further and keeps the tab signed in, with the error shown.
+- The cross-tab message gains an optional `reason` (`signed-out` or `expired`), still with no
+  token or user data.
+- An unauthenticated tab goes to `/signed-out?next=<current path>`, so signing in returns there.
+  A deliberate sign-out, in this tab or another, goes to plain `/signed-out`.
+
+### Cross-tab identity
+
+All tabs share the browser's one HttpOnly refresh cookie. If user Y signs in in tab B while tab A
+shows user X, tab A's next rotation sends Y's cookie and receives a token for Y. The first
+version adopted it, so tab A silently became Y with X's page and cached data still on screen.
+
+- Each tab's session is bound to the user its bootstrap loaded (`/auth/me/`).
+- Every later rotation is verified with the server before its token is adopted: `GET /auth/me/`
+  with exactly that token (`getTokenUser`, `apiRequest({bearer})`). This is the API's own
+  answer, not a claim decoded in the browser. Rotation and verification are one single-flight
+  operation per tab and generation.
+- On a different user, the token is discarded. The tab drops X's token, every cached query and
+  the last-organization hint, and goes to `/signed-out?reason=switched` (no `next`, since that
+  page was X's), which says that another account signed in in this browser without naming either
+  account. Nothing is announced to other tabs and nothing is revoked, so Y's session in tab B
+  continues. Signing in again is explicit.
+- If the verification fails with a 401, the session ends as for any rejected token. A network
+  or server failure adopts nothing and leaves the tab as it was; the caller sees the error.
+- Sign-in runs under the `aems-refresh` Web Lock. A rotation of the previous session that another
+  tab started earlier can then never complete after the sign-in and put the old cookie back.
+- No protocol change: the same endpoints, cookies and CSRF handling as before, and no token,
+  user id or credential in storage or cross-tab messages.
+- Sign-out in a tab that has not yet noticed the switch revokes only that tab's own session
+  (see "Sign-out and session end").
+  - **Correction (security review M1):** the first version sent the cookie, so the backend
+    revoked whichever session the cookie held, Y's, and every tab of Y was signed out. This was
+    reproduced against the real backend (the revoked session belonged to Y).
+
+**Simultaneous sign-ins (security review L7).** Invariant: a tab that signed in as X never
+initialises or shows a session of any other user as if it were its own sign-in.
+
+- Root cause: sign-in runs under the refresh lock but keeps no token; the signed-in page restores
+  its session from the cookie afterwards, in a separate step. If tab B signs in as Y between tab
+  A's sign-in as X and tab A's restore, the cookie is Y's and tab A bound itself to Y (it showed
+  Y's identity on X's page; reproduced against the real backend, both orders).
+- Correction: a successful sign-in keeps the user id from the login response (the server's
+  answer for those credentials, never the typed email) as the tab's *expected sign-in*
+  (`expected-sign-in`). Nothing is put in a URL or sent to other tabs, and each attempt clears it
+  first, so a failed attempt leaves none behind. The first version kept it in module memory only;
+  see "Full page loads" below for why it is now also mirrored in the tab's `sessionStorage`.
+- The bootstrap compares the restored user (`GET /auth/me/`) with it before the session is
+  published: before the gate renders anything, the user is cached or the tab is bound. A
+  different user is refused like a switch: no token, no cached data, no organization hint,
+  `/signed-out?reason=switched`, nothing revoked or announced, so the other account goes on in
+  its tabs. The expectation is used up once a bootstrap settles; one that unmounts first
+  (StrictMode, navigation) or fails with a retryable error keeps it for the next attempt.
+- An ordinary restore (reload, new tab, link) has no expectation and binds to the cookie's user
+  as before, then every rotation is verified as above.
+- Limits: one browser profile has one refresh cookie, so two accounts cannot stay signed in side
+  by side; the later sign-in wins and the other tab must sign in again.
+- Evidence: a real-backend browser test holds the first tab's navigation until the second tab's
+  sign-in has completed, in both orders. It fails on the previous implementation (the first tab
+  stayed on its organization URL as the other account) and passes with the correction.
+
+**Full page loads between sign-in and restore (security review L7, follow-up).** The final
+independent review confirmed that a module-memory expectation was not enough. The move from
+`/sign-in` to the signed-in page is normally an in-app navigation, but Next.js 16.4.6
+(`fetch-server-response.js`) replaces it with a full document load when the router's request
+for the page fails at the network, answers with an error status or with something other than a
+router payload, when the client's build or deployment id differs from the server's (a deployment
+in between), or when the server asks for a document navigation; the user may also reload a page
+that is slow to appear. A full page load discards every module's memory, so the bootstrap saw no
+expectation and bound the tab to whoever owned the cookie: a tab where X had just entered X's
+credentials could come up as Y.
+
+- Decision (owner-approved exception to "no browser storage" for this purpose only): the
+  expectation is mirrored in the tab's `sessionStorage` under `aems.expectedSignIn`, as
+  `{v: 1, userId, attempt, createdAt}`: the login response's user id, a random 128-bit attempt id
+  and the time it was written. No token (access or refresh), password, CSRF value, reset token,
+  profile, email or organization is ever stored, and nothing in `localStorage` or a cookie.
+  `localStorage` was rejected because it is shared by every tab of the origin: one tab's sign-in
+  would constrain the others. Token persistence was not considered.
+- Not a credential: the bootstrap still restores the session from the HttpOnly cookie and asks
+  the server whose it is (`GET /auth/me/`). The record is only a constraint the answer must
+  meet. A forged, stale or copied record can make a tab refuse a session (fail-safe), never
+  select one, authenticate anyone, change permissions, revoke a session or notify other tabs.
+- Lifecycle: `beginSignIn` clears any expectation and checks that storage is writable before the
+  login is sent; `expectSignIn(attempt, userId)` records it once the login succeeded, only for the
+  attempt still under way (an older attempt completing late records nothing and does not
+  navigate); a failed attempt leaves nothing. A bootstrap reads the page load's own copy first,
+  otherwise the stored record, and removes it once settled (matched, refused or no session) only
+  if it is still the same attempt, so an older bootstrap cannot clear a newer sign-in's record.
+  Sign-out clears it. A bootstrap that unmounts first (StrictMode, navigation) or fails with a
+  retryable error keeps it.
+- Expiry: a stored record is honoured for five minutes after the login (and up to one minute
+  "in the future", for clock adjustments), then removed when read; there is no timer. The move to
+  the signed-in page and its bootstrap normally take seconds; five minutes covers a slow network,
+  the fallback page load and a reload of a stalled page, while limiting how long a record that was
+  never settled (sign-in abandoned before a signed-in page loaded, or copied into another tab) can
+  affect restores. Within one page load the in-memory copy does not expire, so a retried bootstrap
+  still checks it. Malformed records (not JSON, wrong version, bad attempt id, missing fields) are
+  removed and ignored.
+- Storage failures fail closed: if storage cannot be written, the sign-in is not sent ("AEMS can't
+  sign you in in this browser"); if the record cannot be written after a successful login, that
+  new session is revoked at once by its own bearer token (`credentials: "omit"`, as in M1) and the
+  same message shown; if a bootstrap without an in-memory expectation cannot read storage, it
+  requests nothing and shows a retryable error naming blocked site data, rather than restore a
+  session it cannot check. Where storage is blocked, cookies normally are too, so no working
+  session is lost by this.
+- Browser behaviour: `sessionStorage` is per tab and per origin; it survives reloads and full page
+  loads in the same tab, and is cleared when the tab closes. Browsers copy it into a tab opened
+  from this one with an opener, or a duplicated tab; such a copy is checked like the original (it
+  matches the cookie's user and is used up, or the copy's tab refuses another user's session and
+  asks for a sign-in). It is not a security boundary between tabs or against script running in
+  the page; it only needs to carry a non-secret id across one navigation.
+- Remaining limits: a record that has expired (a stalled bootstrap or error screen left for more
+  than five minutes and then reloaded) no longer constrains the restore, which then binds to the
+  cookie's user and shows that user's identity, as a new tab does. One browser profile still has
+  one refresh cookie (above).
+- Evidence: the real-backend browser test runs both orders with the usual in-app navigation and
+  with a genuine full page load triggered by Next.js's own fallback (the held router request is
+  answered with a server error, or fails at the network; the document load is real). The full
+  page load cases fail on the module-memory implementation (`8218d8c`) and pass with this one.
+  Another browser test blocks `sessionStorage` and checks that no login is sent.
+
+### Password reset
+
+- The link's `uid` and `token` are read from the fragment after hydration, validated against the
+  documented charset and lengths, and kept only in component state.
+- A later `hashchange` is read only when the new fragment is a reset link (`uid` or `token`
+  present): a newer valid link replaces the current one, a malformed one is refused and
+  removed. Other fragments, such as the skip link's `#main`, leave the form as it is. A repeated
+  effect with no fragment (React StrictMode) keeps an accepted link.
+  - **Correction (security review M2):** the first version re-read on every `hashchange`, so
+    activating "Skip to main content" turned a valid link into "can't be used".
+- The fragment is removed at once with `history.replaceState`, so no history entry keeps it.
+  - **Correction (security review):** Next.js 16.4 patches `history.replaceState` so that its
+    router adopts the new URL, unless the state passed is its own (`__NA`). The first version
+    passed `history.state`, and it ran in a child effect, before the router (a parent) installed
+    the patch. Either way the router kept `#uid=…&token=…` as its canonical URL and wrote it back
+    to the address bar on the next router update. This was reproduced in Chromium with
+    `router.refresh()`. Passing `null` alone did not fix it. The removal now passes `null` and is
+    repeated once the render's effects have run, unless the page has moved on. A real-browser
+    test covers a router update, back and forward, remount and reload.
+- The page also sets `Referrer-Policy: no-referrer` through metadata.
+- A completed reset broadcasts session end to this browser's other tabs, because the backend
+  revoked every session.
+- Invalid, expired, used and malformed links all show one "can't be used" state with a link to
+  request a new one.
+
+### Change password
+
+- The backend revokes every session and returns a new access token and refresh cookie for the
+  caller. The page adopts the token through `adoptToken()`, so this browser stays signed in and
+  other devices are signed out.
+- **Masked field errors.** The backend replaces messages on sensitive fields (`SENSITIVE_FIELD_MESSAGE`,
+  "This value is invalid."), so the forms map the field to their own wording:
+  - `current_password` → "The current password is incorrect."
+  - `new_password` → the backend's validator rules in plain language (no new policy; the
+    configurable minimum length is not shown because no API exposes it).
+- Confirmation matching is the only rule checked client-side.
+
+### Sessions
+
+- The list shows only what the API returns:
+  - sign-in time;
+  - last refresh;
+  - expiry;
+  - the IP address and raw user agent recorded at sign-in;
+  - "This browser" for `current`.
+  Nothing is derived (no device names or locations) and no token is part of the response.
+- "Sign out other sessions" needs confirmation in an alert dialog. Afterwards it shows the count
+  and refreshes the list.
+
+### Testing
+
+- Unit and component tests (Vitest, MSW, axe) cover:
+  - validation;
+  - loading;
+  - API and network errors;
+  - rate limiting;
+  - password visibility;
+  - generic anti-enumeration answers;
+  - the fragment handling;
+  - the session list and confirmation dialog;
+  - sign-out success and failure;
+  - the redirect validation.
+- `e2e/account.spec.ts` drives the UI against the real backend: sign-in (valid, invalid, unknown,
+  open redirects, organization context), sign-out across tabs, Mailpit-driven reset, change
+  password, and sessions with revoke-others. It runs on desktop Chromium, mobile Chromium and
+  WebKit, with axe in both themes.
+- Tests that change an account use a dedicated seeded account per lane and retry attempt.
+- The seed waits for `Retry-After` when the backend's invitation limit is reached; no limit is
+  relaxed for tests.
+
+### Not in R1b
+
+- Product rename and metadata (R1c); R2 and later features.
+- Revoking a single other session (the API exists; the approved scope is "sign out other sessions").
+- MFA, SSO and self-service registration.
 
 ## Alternatives considered
 

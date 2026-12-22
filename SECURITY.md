@@ -8,7 +8,7 @@ security-relevant background commands, and the known limitations.
 
 > **Status.** Phase 1 (backend foundation) has been implemented and reviewed in eight batches. The
 > Phase 1 frontend (FE-1A shell, FE-1B API integration and session foundation) connects to it
-> through a same-origin proxy; sign-in UI arrives with R1 (formerly FE-2). Security requirements
+> through a same-origin proxy; R1b adds the sign-in, sign-out, password and session pages. Security requirements
 > for the redesigned product (question banks, exams, scans, results) are in
 > [docs/redesign/security-and-tenancy.md](docs/redesign/security-and-tenancy.md).
 > AEMS has **not** been deployed, penetration-tested by a third party or certified against any
@@ -102,6 +102,49 @@ enforced in the backend and, where possible, again in the database.
   - Injected inline scripts and event handlers are blocked (E2E-verified).
 - **Headers.** `nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy`, `Permissions-Policy`, COOP
   and CORP `same-origin`; HSTS in production; every page `noindex`.
+- **Account pages (R1b, ADR-0020 part 3).**
+  - Sign-in posts JSON and never keeps the returned access token: the session is restored from the
+    HttpOnly cookie as on any page load.
+  - One generic message for every failed sign-in; reset requests always show the API's single
+    202 text (no account enumeration).
+  - `?next=` is followed only for same-origin application paths (open redirects refused). The
+    input is checked before and after URL normalisation; dot segments, empty segments and
+    percent-encoded slashes, backslashes and control characters are refused.
+  - A tab is bound to the user it restored. Every later token rotation is verified with the API
+    (`/auth/me/` with the new token) before it is adopted. If another user has since signed in
+    in this browser, the tab discards the token, drops the previous user's cached data and
+    organization hint, and requires sign-in. It never switches identity silently.
+  - The CSRF bootstrap (`GET /auth/csrf/`) returns Django's masked token as well as setting the
+    cookie, so the client never depends on reading a just-set cookie (WebKit delay). The
+    double-submit and Origin/Referer checks are unchanged; the response is `no-store`; the token
+    is kept only in memory, never logged, and is not a credential.
+  - Sign-out revokes on the server before any tab drops its state; failure keeps the user
+    signed in and says so. It revokes only sessions verified as the tab's own: under the refresh
+    lock it rotates the cookie, asks `/auth/me/` who owns the new token, and revokes by bearer
+    token with no cookie sent (`credentials: "omit"`), so the backend revokes exactly the verified
+    session. If another user has since signed in in this browser, only the tab's own session is
+    revoked and that user's session and tabs continue. The final cookie-clearing rotation
+    is answered 401 and recorded as an `auth.refresh.rejected` security event; this is expected.
+  - The session restored right after a sign-in must belong to the user that sign-in returned. If
+    another tab's later sign-in already replaced the shared cookie, the tab refuses that session
+    before showing anything, revokes and announces nothing, and asks for a new sign-in
+    (`/signed-out?reason=switched`). The expected user id is kept in memory and mirrored in the
+    tab's `sessionStorage` (`aems.expectedSignIn`: user id, random attempt id and time only; no
+    token or other credential), so a full page load that Next.js substitutes for the in-app
+    navigation (failed router request, deployment change, server request) cannot lose it. It is
+    honoured for five minutes, removed once the restore settles and on sign-out, and is not a
+    credential: it can only make a tab refuse a session. If the tab's storage is unavailable the
+    sign-in is not started, or the new session is revoked, and a restore that cannot read it
+    stops with an error (ADR-0020, "Full page loads between sign-in and restore").
+  - A reset link survives in-page navigation (the skip link's `#main`, other fragments and
+    StrictMode effect replays); only a new reset fragment replaces or invalidates it.
+  - The reset `uid` and token are read from the URL fragment, removed from the address bar,
+    history and the router's own URL at once, held only in memory, and the page sends no Referer.
+  - The session list shows only backend-recorded metadata; revoking other sessions requires
+    confirmation.
+  - Credential forms (`CredentialForm`) are `method="post"` and keep their controls disabled
+    until hydration: the browser can never submit them natively, which would put the email and
+    password in the URL, and input typed before hydration cannot be silently wiped.
 
 ### Organization and tenant isolation
 
@@ -403,4 +446,7 @@ These are deliberate Phase 1 scope limits or residual risks, not open defects:
 | Browsers without Web Locks | Refreshes are then serialised only within a tab; two tabs refreshing at the same moment make the backend revoke the session (the user is signed out, nothing is exposed). |
 | Client-side route protection | Pages are protected in the browser because access tokens never reach the server render; the API authorises every request. |
 | `style-src 'unsafe-inline'` | Approved CSP trade-off for UI-library inline styles; scripts remain nonce-only. |
-| No sign-in UI yet | R1 (formerly FE-2) adds sign-in, sign-out and password management; FE-1B ships the session foundation only. |
+| Password feedback is generic | The API masks messages on password fields by design, so the UI cannot say which rule a rejected password broke; it lists the rules in plain language. |
+| Password change racing another tab's refresh | If another tab of the same browser rotates the old refresh cookie while a password change is in flight, the backend may reject it and every tab of that browser signs out (fails safe; nothing is exposed). |
+| One refresh cookie per browser profile | Two accounts cannot stay signed in side by side in one browser profile: the later sign-in owns the cookie, and other tabs are signed out (never switched) when they notice. A restore more than five minutes after the sign-in (an error or stalled page left open, then reloaded) no longer has the sign-in's expectation and binds to whoever owns the cookie, showing that account's identity, as a new tab does. |
+| Last-organization hint across users | The hint is cleared on deliberate sign-out. After an expired session, a different user signing in on the same browser may first see the organization not-found view (the API denies access; the hint is then cleared). |

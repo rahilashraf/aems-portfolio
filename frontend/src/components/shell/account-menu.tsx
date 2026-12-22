@@ -1,18 +1,23 @@
 "use client";
 
-import { ChevronsUpDown, CircleUserRound } from "lucide-react";
-import { type ReactNode } from "react";
+import { ChevronsUpDown, CircleUserRound, KeyRound, LogOut, MonitorSmartphone } from "lucide-react";
+import Link from "next/link";
+import { useState, type ReactNode } from "react";
+import { toast } from "sonner";
 
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";
 import { Button } from "@/components/ui/button";
 import {
   DropdownMenu,
   DropdownMenuContent,
+  DropdownMenuGroup,
+  DropdownMenuItem,
   DropdownMenuLabel,
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { SidebarMenu, SidebarMenuButton, SidebarMenuItem } from "@/components/ui/sidebar";
+import { useSessionActions } from "@/lib/auth/session";
 import { initials } from "@/lib/shell/format";
 import { type ShellUser } from "@/lib/shell/types";
 
@@ -20,11 +25,30 @@ import { ThemeMenuItems } from "./theme-menu";
 import { useRailTooltip } from "./use-rail-tooltip";
 
 /**
- * Account controls: identity and theme. Sign-out and password management arrive with the
- * authentication batch (FE-2); no inactive entries are shown before then.
+ * Account controls: identity, account pages (password, sessions), theme and sign-out (R1b).
+ * Sign-out revokes the session on the server first; if that fails the user stays signed in and
+ * is told so. Outside a SessionProvider (development previews) there is nothing to sign out of,
+ * so the item is not shown.
  */
 export function AccountMenu({ user, variant }: { user: ShellUser; variant: "sidebar" | "header" }) {
   const label = initials(user.fullName, user.email);
+  const actions = useSessionActions();
+  const [signingOut, setSigningOut] = useState(false);
+
+  const signOut = async () => {
+    if (!actions || signingOut) return;
+    setSigningOut(true);
+    try {
+      await actions.signOut();
+    } catch {
+      toast.error("You couldn't be signed out", {
+        description: "AEMS couldn't be reached. Check your connection and try again.",
+      });
+    } finally {
+      setSigningOut(false);
+    }
+  };
+
   const content = (
     <DropdownMenuContent
       align="end"
@@ -36,7 +60,36 @@ export function AccountMenu({ user, variant }: { user: ShellUser; variant: "side
         <span className="block truncate text-xs text-muted-foreground">{user.email}</span>
       </DropdownMenuLabel>
       <DropdownMenuSeparator />
+      <DropdownMenuGroup>
+        <DropdownMenuItem asChild>
+          <Link href="/account/password">
+            <KeyRound aria-hidden="true" />
+            Change password
+          </Link>
+        </DropdownMenuItem>
+        <DropdownMenuItem asChild>
+          <Link href="/account/sessions">
+            <MonitorSmartphone aria-hidden="true" />
+            Sessions
+          </Link>
+        </DropdownMenuItem>
+      </DropdownMenuGroup>
+      <DropdownMenuSeparator />
       <ThemeMenuItems />
+      {actions ? (
+        <>
+          <DropdownMenuSeparator />
+          <DropdownMenuItem
+            disabled={signingOut}
+            onSelect={() => {
+              void signOut();
+            }}
+          >
+            <LogOut aria-hidden="true" />
+            {signingOut ? "Signing out…" : "Sign out"}
+          </DropdownMenuItem>
+        </>
+      ) : null}
     </DropdownMenuContent>
   );
 

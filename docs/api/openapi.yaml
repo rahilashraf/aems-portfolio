@@ -46,8 +46,10 @@ paths:
   /api/v1/auth/csrf/:
     get:
       operationId: auth_csrf
-      description: Sets the `csrftoken` cookie used as `X-CSRFToken` on cookie-authenticated
-        calls.
+      description: Sets the `csrftoken` cookie and returns a masked token for the
+        `X-CSRFToken` header on cookie-authenticated calls, so clients need not read
+        the cookie back at once (some browsers expose a new cookie to scripts only
+        after a delay). Never cached.
       summary: Issue the CSRF cookie
       tags:
       - auth
@@ -2773,7 +2775,13 @@ components:
       properties:
         detail:
           type: string
+        csrf_token:
+          type: string
+          description: 'Masked CSRF token for the `X-CSRFToken` header (Django `get_token()`),
+            valid with the `csrftoken` cookie set by this response. Not a credential:
+            it only proves same-origin intent alongside that cookie.'
       required:
+      - csrf_token
       - detail
     Detail:
       type: object

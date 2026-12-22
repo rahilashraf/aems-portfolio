@@ -84,6 +84,10 @@ Backend ─▶ Frontend ─▶ Integration and testing ─▶ Independent review
 - **R1a status (2026-12-06):** backend implementation authorized and submitted as a draft pull
   request; it awaits an independent security review before merge authorization. R1b and R1c
   have not started. See the implementation notes in ADR-0022.
+- **R1a status (2026-12-12):** reviewed, corrected and merged (pull request #17).
+- **R1b status (2026-12-12):** the account UI below (except product name in metadata, which is
+  R1c) is implemented as a draft pull request awaiting review, with no backend change. See
+  [ADR-0020](../adr/0020-frontend-architecture.md) part 3. R1c has not started.
 - If adopted:
   - a transaction-scoped tenant context: a dispatch-level request boundary for protected views
     (not middleware; ADR-0022 §5.1) and a worker helper;

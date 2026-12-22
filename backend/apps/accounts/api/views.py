@@ -12,6 +12,7 @@ from django.conf import settings
 from django.db import transaction
 from django.middleware.csrf import get_token
 from django.utils import timezone
+from django.utils.cache import add_never_cache_headers
 from drf_spectacular.utils import OpenApiParameter, extend_schema
 from rest_framework import exceptions, status
 from rest_framework.authentication import get_authorization_header
@@ -101,14 +102,21 @@ class CsrfView(PublicAuthView):
         operation_id="auth_csrf",
         summary="Issue the CSRF cookie",
         description=(
-            "Sets the `csrftoken` cookie used as `X-CSRFToken` on cookie-authenticated calls."
+            "Sets the `csrftoken` cookie and returns a masked token for the `X-CSRFToken` header "
+            "on cookie-authenticated calls, so clients need not read the cookie back at once "
+            "(some browsers expose a new cookie to scripts only after a delay). Never cached."
         ),
         responses={200: s.CsrfResponseSerializer},
         tags=[TAG],
     )
     def get(self, request: Request) -> Response:
-        get_token(request._request)  # CsrfViewMiddleware sets the cookie on the response
-        return Response({"detail": "CSRF cookie set."})
+        # Django's own mechanism: CsrfViewMiddleware sets (or keeps) the cookie secret on the
+        # response, and the returned value is a freshly masked form of that same secret, which
+        # the middleware accepts as the header. The secret itself is never returned.
+        token = get_token(request._request)
+        response = Response({"detail": "CSRF cookie set.", "csrf_token": token})
+        add_never_cache_headers(response)
+        return response
 
 
 class LoginView(PublicAuthView):

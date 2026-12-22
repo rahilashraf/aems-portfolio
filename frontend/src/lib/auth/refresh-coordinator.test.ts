@@ -6,6 +6,7 @@ import {
   REFRESH_LOCK,
   createRefreshCoordinator,
   type LockManagerLike,
+  withRefreshLock,
 } from "./refresh-coordinator";
 
 const token = (value: string): TokenResponse => ({ access_token: value, expires_in: 600 });
@@ -112,5 +113,36 @@ describe("createRefreshCoordinator", () => {
     await expect(old).resolves.toEqual(token("old"));
     await expect(sameGeneration).resolves.toEqual(token("old"));
     expect(rotate).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("withRefreshLock", () => {
+  it("runs an operation (sign-in) strictly after a rotation another tab started", async () => {
+    const locks = sharedLocks();
+    const order: string[] = [];
+    const rotation = deferred<TokenResponse | null>();
+    const otherTab = createRefreshCoordinator(() => {
+      order.push("rotation started");
+      return rotation.promise.then((result) => {
+        order.push("rotation done");
+        return result;
+      });
+    }, locks);
+    const rotating = otherTab.refresh();
+    const signIn = withRefreshLock(async () => {
+      order.push("sign-in");
+      return "signed-in";
+    }, locks);
+    await Promise.resolve();
+    expect(order).toEqual(["rotation started"]);
+    rotation.resolve(token("old-session"));
+    await expect(signIn).resolves.toBe("signed-in");
+    await rotating;
+    expect(order).toEqual(["rotation started", "rotation done", "sign-in"]);
+    expect(locks.names).toEqual([REFRESH_LOCK, REFRESH_LOCK]);
+  });
+
+  it("runs the operation directly without Web Locks", async () => {
+    await expect(withRefreshLock(async () => 42, null)).resolves.toBe(42);
   });
 });
