@@ -4,7 +4,12 @@ import { http, HttpResponse } from "msw";
 import { StrictMode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { clearExpectedSignIn, expectedSignIn, expectSignIn } from "@/lib/auth/expected-sign-in";
+import {
+  beginSignIn,
+  clearExpectedSignIn,
+  expectSignIn,
+  readExpectedSignIn,
+} from "@/lib/auth/expected-sign-in";
 import { SESSION_CHANNEL } from "@/lib/auth/session-channel";
 import { axeViolations } from "@/test/axe";
 import { problem, setupApiServer } from "@/test/api";
@@ -27,6 +32,29 @@ beforeEach(() => {
   router.replace.mockReset();
   clearExpectedSignIn();
 });
+
+const EXPECTED_SIGN_IN_KEY = "aems.expectedSignIn";
+
+/** The user id this tab's next bootstrap will expect, or null. */
+function expectedUser(): string | null {
+  const read = readExpectedSignIn();
+  return read.status === "expected" ? read.expectation.userId : null;
+}
+
+/** Make every access to this tab's sessionStorage throw, as blocked site data does. */
+function blockSessionStorage(): () => void {
+  const original = Object.getOwnPropertyDescriptor(window, "sessionStorage");
+  Object.defineProperty(window, "sessionStorage", {
+    configurable: true,
+    get() {
+      throw new DOMException("The operation is insecure.", "SecurityError");
+    },
+  });
+  return () => {
+    if (original) Object.defineProperty(window, "sessionStorage", original);
+    else delete (window as { sessionStorage?: Storage }).sessionStorage;
+  };
+}
 afterEach(() => window.history.replaceState(null, "", "/"));
 
 async function fillSignIn(email = USER.email, password = PASSWORD) {
@@ -118,17 +146,24 @@ describe("SignInForm", () => {
     renderWithProviders(<SignInForm next="/" />);
     await fillSignIn("SOMEONE@example.org");
     await waitFor(() => expect(router.replace).toHaveBeenCalledWith("/"));
-    expect(expectedSignIn()).toBe(signedIn.id);
-    // Memory only: nothing about the account is stored or put in the destination.
-    expect(JSON.stringify({ ...window.localStorage, ...window.sessionStorage })).not.toContain(
-      signedIn.id,
-    );
+    expect(expectedUser()).toBe(signedIn.id);
+    // Kept for a full page load in this tab's sessionStorage, as the user id alone: no token,
+    // address or profile, nothing in localStorage, a cookie or the destination.
+    const stored = JSON.parse(
+      window.sessionStorage.getItem(EXPECTED_SIGN_IN_KEY) ?? "null",
+    ) as Record<string, unknown>;
+    expect(Object.keys(stored).sort()).toEqual(["attempt", "createdAt", "userId", "v"]);
+    expect(stored.userId).toBe(signedIn.id);
+    expect(window.sessionStorage).toHaveLength(1);
+    expect(JSON.stringify(window.sessionStorage)).not.toContain("login-token");
+    expect(JSON.stringify(window.sessionStorage)).not.toMatch(/someone|example\.org|Ada/i);
+    expect(JSON.stringify(window.localStorage)).not.toContain(signedIn.id);
     expect(document.cookie).not.toContain(signedIn.id);
     expect(String(router.replace.mock.calls[0]?.[0])).not.toContain(signedIn.id);
   });
 
   it("leaves no expectation from an earlier sign-in after a failed attempt (L7)", async () => {
-    expectSignIn(USER.id); // an earlier sign-in in this tab
+    expectSignIn(beginSignIn()!, USER.id); // an earlier sign-in in this tab
     server.use(
       http.post("/api/v1/auth/login/", () =>
         problem(401, "invalid_credentials", { detail: "Invalid email or password." }),
@@ -137,8 +172,87 @@ describe("SignInForm", () => {
     renderWithProviders(<SignInForm next="/" />);
     await fillSignIn();
     expect(await screen.findByRole("alert")).toHaveTextContent(INVALID_CREDENTIALS_MESSAGE);
-    expect(expectedSignIn()).toBeNull();
+    expect(expectedUser()).toBeNull();
+    expect(window.sessionStorage.getItem(EXPECTED_SIGN_IN_KEY)).toBeNull();
     expect(router.replace).not.toHaveBeenCalled();
+  });
+
+  it("does not sign in at all when this tab's storage is unavailable (L7, fails closed)", async () => {
+    let logins = 0;
+    server.use(
+      http.post("/api/v1/auth/login/", () => {
+        logins += 1;
+        return HttpResponse.json({ access_token: "login-token", expires_in: 600, user: USER });
+      }),
+    );
+    const restore = blockSessionStorage();
+    try {
+      renderWithProviders(<SignInForm next="/" />);
+      await fillSignIn();
+      expect(await screen.findByRole("alert")).toHaveTextContent(
+        "AEMS can't sign you in in this browser",
+      );
+    } finally {
+      restore();
+    }
+    expect(logins).toBe(0); // no session was created
+    expect(router.replace).not.toHaveBeenCalled();
+    expect(screen.getByLabelText("Password", { selector: "input" })).toHaveValue("");
+    expect(screen.getByRole("button", { name: "Sign in" })).toBeEnabled();
+  });
+
+  it("ends the new session by its own token if the expectation cannot be stored after the login (L7)", async () => {
+    const revoked: { authorization: string | null; cookie: string | null }[] = [];
+    server.use(
+      http.post("/api/v1/auth/login/", () => {
+        // Storage fills up (or is blocked) between the check before the login and the record.
+        vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+          throw new DOMException("Quota exceeded.", "QuotaExceededError");
+        });
+        return HttpResponse.json({ access_token: "login-token", expires_in: 600, user: USER });
+      }),
+      http.post("/api/v1/auth/logout/", ({ request }) => {
+        revoked.push({
+          authorization: request.headers.get("Authorization"),
+          cookie: request.headers.get("Cookie"),
+        });
+        return new HttpResponse(null, { status: 204 });
+      }),
+    );
+    renderWithProviders(<SignInForm next="/" />);
+    await fillSignIn();
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "AEMS can't sign you in in this browser",
+    );
+    expect(revoked).toEqual([{ authorization: "Bearer login-token", cookie: null }]);
+    expect(router.replace).not.toHaveBeenCalled();
+    expect(expectedUser()).toBeNull();
+  });
+
+  it("lets a newer sign-in decide when an older one completes late (L7)", async () => {
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    server.use(
+      http.post("/api/v1/auth/login/", async () => {
+        await held;
+        return HttpResponse.json({ access_token: "login-token", expires_in: 600, user: USER });
+      }),
+    );
+    const view = renderWithProviders(<SignInForm next="/" />);
+    await fillSignIn();
+    // The form is left and a new sign-in begins (in another mount of the form) before it ends.
+    view.unmount();
+    const newer = beginSignIn()!;
+    release();
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    });
+    // The older login records nothing and does not navigate; the newer attempt still can record.
+    expect(router.replace).not.toHaveBeenCalled();
+    expect(expectedUser()).toBeNull();
+    expect(expectSignIn(newer, USER.id)).toBe("recorded");
   });
 
   it("answers wrong credentials with one generic message and clears the password", async () => {

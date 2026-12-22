@@ -19,7 +19,12 @@ import { createQueryClient, queryKeys } from "@/lib/api/query";
 import { type TokenResponse, type User } from "@/lib/api/schemas";
 import { forgetOrganization } from "@/lib/org/last-organization";
 
-import { expectedSignIn, settleExpectedSignIn } from "./expected-sign-in";
+import {
+  ExpectedSignInUnavailableError,
+  clearExpectedSignIn,
+  readExpectedSignIn,
+  settleExpectedSignIn,
+} from "./expected-sign-in";
 import { signOutSession, type SignOutScope } from "./logout";
 import { rotateRefreshToken } from "./refresh";
 import {
@@ -68,10 +73,12 @@ import { RENEW_BEFORE_EXPIRY_MS, tokenStore } from "./token-store";
  *
  * Expected sign-in (R1b correction L7): the bootstrap right after a sign-in in this tab restores
  * the session from the same shared cookie, which another tab's later sign-in may already have
- * replaced. The sign-in leaves the user id the server returned (`expected-sign-in`, memory only);
- * the bootstrap compares the restored user with it before the session is published, and refuses
- * another user's session the same way (reason "switched"). An ordinary restore (reload, new tab)
- * has no expectation and binds to the cookie's user as before.
+ * replaced. The sign-in leaves the user id the server returned (`expected-sign-in`: in memory,
+ * mirrored in this tab's sessionStorage so that a full page load on the way cannot lose it); the
+ * bootstrap compares the restored user with it before the session is published, and refuses
+ * another user's session the same way (reason "switched"). A restore without a pending sign-in
+ * (reload, new tab) has no expectation and binds to the cookie's user as before. If storage cannot
+ * be read, the bootstrap cannot tell whether a sign-in is pending and stops with an error.
  *
  * `reason` on the unauthenticated state: "signed-out" (deliberate, here or in another tab),
  * "expired" (ended, revoked or rejected), "missing" (no session when the page loaded) or
@@ -278,6 +285,7 @@ export function SessionProvider({
       throw error;
     }
     forgetOrganization();
+    clearExpectedSignIn();
     if (scope === "browser") {
       end("signed-out");
     } else {
@@ -335,15 +343,22 @@ export function SessionProvider({
     const epoch = tokenStore.invalidate();
     const stale = () => tokenStore.epoch() !== epoch;
     // The user this tab has just signed in as, if it has (L7); null for an ordinary restore.
-    const expected = expectedSignIn();
+    const read = readExpectedSignIn();
+    const expectation = read.status === "expected" ? read.expectation : null;
     let unmounted = false;
     // Once this bootstrap has an answer (session established, refused or ended), the expectation
     // is used up. An unmounted bootstrap (StrictMode replay, navigation) leaves it for the next one,
     // and so does a failure the user can retry.
     const settle = () => {
-      if (!unmounted) settleExpectedSignIn(expected);
+      if (!unmounted) settleExpectedSignIn(expectation);
     };
     void (async () => {
+      if (read.status === "unavailable") {
+        // Fail closed: without storage it cannot be told whether this tab has just signed in as
+        // someone other than the cookie's user. Nothing is requested; the user may retry.
+        setState({ status: "error", error: new ExpectedSignInUnavailableError() });
+        return;
+      }
       try {
         const token = await refresh().finally(() => {
           if (!stale()) bootstrapping.current = false;
@@ -358,7 +373,7 @@ export function SessionProvider({
           return;
         }
         settle();
-        if (expected !== null && user.id !== expected) {
+        if (expectation !== null && user.id !== expectation.userId) {
           // Another account signed in in this browser after this tab's sign-in, and the shared
           // cookie is now theirs. Their session is not this tab's: refuse it before anything is
           // shown or cached, revoke nothing and announce nothing (it goes on in their tabs).
