@@ -590,10 +590,10 @@ initialises or shows a session of any other user as if it were its own sign-in.
   A's sign-in as X and tab A's restore, the cookie is Y's and tab A bound itself to Y (it showed
   Y's identity on X's page; reproduced against the real backend, both orders).
 - Correction: a successful sign-in keeps the user id from the login response (the server's
-  answer for those credentials, never the typed email) in module memory (`expected-sign-in`).
-  Nothing is stored, put in a URL or sent to other tabs, and each attempt clears it first, so a
-  failed attempt leaves none behind. The in-app navigation to the signed-in page mounts a new
-  `SessionProvider` but keeps the module, so the expectation reaches the bootstrap.
+  answer for those credentials, never the typed email) as the tab's *expected sign-in*
+  (`expected-sign-in`). Nothing is put in a URL or sent to other tabs, and each attempt clears it
+  first, so a failed attempt leaves none behind. The first version kept it in module memory only;
+  see "Full page loads" below for why it is now also mirrored in the tab's `sessionStorage`.
 - The bootstrap compares the restored user (`GET /auth/me/`) with it before the session is
   published: before the gate renders anything, the user is cached or the tab is bound. A
   different user is refused like a switch: no token, no cached data, no organization hint,
@@ -603,12 +603,71 @@ initialises or shows a session of any other user as if it were its own sign-in.
 - An ordinary restore (reload, new tab, link) has no expectation and binds to the cookie's user
   as before, then every rotation is verified as above.
 - Limits: one browser profile has one refresh cookie, so two accounts cannot stay signed in side
-  by side; the later sign-in wins and the other tab must sign in again. A full page load between
-  sign-in and restore (no client-side navigation) loses the in-memory expectation and restores
-  whoever owns the cookie, as any reload does; the tab then shows that account's own identity.
+  by side; the later sign-in wins and the other tab must sign in again.
 - Evidence: a real-backend browser test holds the first tab's navigation until the second tab's
   sign-in has completed, in both orders. It fails on the previous implementation (the first tab
   stayed on its organization URL as the other account) and passes with the correction.
+
+**Full page loads between sign-in and restore (security review L7, follow-up).** The final
+independent review confirmed that a module-memory expectation was not enough. The move from
+`/sign-in` to the signed-in page is normally an in-app navigation, but Next.js 16.4.6
+(`fetch-server-response.js`) replaces it with a full document load when the router's request
+for the page fails at the network, answers with an error status or with something other than a
+router payload, when the client's build or deployment id differs from the server's (a deployment
+in between), or when the server asks for a document navigation; the user may also reload a page
+that is slow to appear. A full page load discards every module's memory, so the bootstrap saw no
+expectation and bound the tab to whoever owned the cookie: a tab where X had just entered X's
+credentials could come up as Y.
+
+- Decision (owner-approved exception to "no browser storage" for this purpose only): the
+  expectation is mirrored in the tab's `sessionStorage` under `aems.expectedSignIn`, as
+  `{v: 1, userId, attempt, createdAt}`: the login response's user id, a random 128-bit attempt id
+  and the time it was written. No token (access or refresh), password, CSRF value, reset token,
+  profile, email or organization is ever stored, and nothing in `localStorage` or a cookie.
+  `localStorage` was rejected because it is shared by every tab of the origin: one tab's sign-in
+  would constrain the others. Token persistence was not considered.
+- Not a credential: the bootstrap still restores the session from the HttpOnly cookie and asks
+  the server whose it is (`GET /auth/me/`). The record is only a constraint the answer must
+  meet. A forged, stale or copied record can make a tab refuse a session (fail-safe), never
+  select one, authenticate anyone, change permissions, revoke a session or notify other tabs.
+- Lifecycle: `beginSignIn` clears any expectation and checks that storage is writable before the
+  login is sent; `expectSignIn(attempt, userId)` records it once the login succeeded, only for the
+  attempt still under way (an older attempt completing late records nothing and does not
+  navigate); a failed attempt leaves nothing. A bootstrap reads the page load's own copy first,
+  otherwise the stored record, and removes it once settled (matched, refused or no session) only
+  if it is still the same attempt, so an older bootstrap cannot clear a newer sign-in's record.
+  Sign-out clears it. A bootstrap that unmounts first (StrictMode, navigation) or fails with a
+  retryable error keeps it.
+- Expiry: a stored record is honoured for five minutes after the login (and up to one minute
+  "in the future", for clock adjustments), then removed when read; there is no timer. The move to
+  the signed-in page and its bootstrap normally take seconds; five minutes covers a slow network,
+  the fallback page load and a reload of a stalled page, while limiting how long a record that was
+  never settled (sign-in abandoned before a signed-in page loaded, or copied into another tab) can
+  affect restores. Within one page load the in-memory copy does not expire, so a retried bootstrap
+  still checks it. Malformed records (not JSON, wrong version, bad attempt id, missing fields) are
+  removed and ignored.
+- Storage failures fail closed: if storage cannot be written, the sign-in is not sent ("AEMS can't
+  sign you in in this browser"); if the record cannot be written after a successful login, that
+  new session is revoked at once by its own bearer token (`credentials: "omit"`, as in M1) and the
+  same message shown; if a bootstrap without an in-memory expectation cannot read storage, it
+  requests nothing and shows a retryable error naming blocked site data, rather than restore a
+  session it cannot check. Where storage is blocked, cookies normally are too, so no working
+  session is lost by this.
+- Browser behaviour: `sessionStorage` is per tab and per origin; it survives reloads and full page
+  loads in the same tab, and is cleared when the tab closes. Browsers copy it into a tab opened
+  from this one with an opener, or a duplicated tab; such a copy is checked like the original (it
+  matches the cookie's user and is used up, or the copy's tab refuses another user's session and
+  asks for a sign-in). It is not a security boundary between tabs or against script running in
+  the page; it only needs to carry a non-secret id across one navigation.
+- Remaining limits: a record that has expired (a stalled bootstrap or error screen left for more
+  than five minutes and then reloaded) no longer constrains the restore, which then binds to the
+  cookie's user and shows that user's identity, as a new tab does. One browser profile still has
+  one refresh cookie (above).
+- Evidence: the real-backend browser test runs both orders with the usual in-app navigation and
+  with a genuine full page load triggered by Next.js's own fallback (the held router request is
+  answered with a server error, or fails at the network; the document load is real). The full
+  page load cases fail on the module-memory implementation (`8218d8c`) and pass with this one.
+  Another browser test blocks `sessionStorage` and checks that no login is sent.
 
 ### Password reset
 

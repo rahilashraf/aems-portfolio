@@ -125,10 +125,17 @@ enforced in the backend and, where possible, again in the database.
     session. If another user has since signed in in this browser, only the tab's own session is
     revoked and that user's session and tabs continue. The final cookie-clearing rotation
     is answered 401 and recorded as an `auth.refresh.rejected` security event; this is expected.
-  - The session restored right after a sign-in must belong to the user that sign-in returned
-    (kept in memory only). If another tab's later sign-in already replaced the shared cookie, the
-    tab refuses that session before showing anything, revokes and announces nothing, and asks for
-    a new sign-in (`/signed-out?reason=switched`).
+  - The session restored right after a sign-in must belong to the user that sign-in returned. If
+    another tab's later sign-in already replaced the shared cookie, the tab refuses that session
+    before showing anything, revokes and announces nothing, and asks for a new sign-in
+    (`/signed-out?reason=switched`). The expected user id is kept in memory and mirrored in the
+    tab's `sessionStorage` (`aems.expectedSignIn`: user id, random attempt id and time only; no
+    token or other credential), so a full page load that Next.js substitutes for the in-app
+    navigation (failed router request, deployment change, server request) cannot lose it. It is
+    honoured for five minutes, removed once the restore settles and on sign-out, and is not a
+    credential: it can only make a tab refuse a session. If the tab's storage is unavailable the
+    sign-in is not started, or the new session is revoked, and a restore that cannot read it
+    stops with an error (ADR-0020, "Full page loads between sign-in and restore").
   - A reset link survives in-page navigation (the skip link's `#main`, other fragments and
     StrictMode effect replays); only a new reset fragment replaces or invalidates it.
   - The reset `uid` and token are read from the URL fragment, removed from the address bar,
@@ -441,5 +448,5 @@ These are deliberate Phase 1 scope limits or residual risks, not open defects:
 | `style-src 'unsafe-inline'` | Approved CSP trade-off for UI-library inline styles; scripts remain nonce-only. |
 | Password feedback is generic | The API masks messages on password fields by design, so the UI cannot say which rule a rejected password broke; it lists the rules in plain language. |
 | Password change racing another tab's refresh | If another tab of the same browser rotates the old refresh cookie while a password change is in flight, the backend may reject it and every tab of that browser signs out (fails safe; nothing is exposed). |
-| One refresh cookie per browser profile | Two accounts cannot stay signed in side by side in one browser profile: the later sign-in owns the cookie, and other tabs are signed out (never switched) when they notice. A full page load between a sign-in and its restore restores whoever owns the cookie, showing that account's identity. |
+| One refresh cookie per browser profile | Two accounts cannot stay signed in side by side in one browser profile: the later sign-in owns the cookie, and other tabs are signed out (never switched) when they notice. A restore more than five minutes after the sign-in (an error or stalled page left open, then reloaded) no longer has the sign-in's expectation and binds to whoever owns the cookie, showing that account's identity, as a new tab does. |
 | Last-organization hint across users | The hint is cleared on deliberate sign-out. After an expired session, a different user signing in on the same browser may first see the organization not-found view (the API denies access; the hint is then cleared). |
