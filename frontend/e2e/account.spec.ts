@@ -85,6 +85,70 @@ test.describe("sign-in", () => {
     });
   }
 
+  test("does not sign in when the browser blocks this tab's session storage (L7)", async ({
+    context,
+    page,
+    accounts,
+  }) => {
+    // As with blocked site data: every use of sessionStorage throws. The sign-in could not keep
+    // the record that lets its tab check the restored session, so it must not start at all.
+    await page.addInitScript(() => {
+      Object.defineProperty(window, "sessionStorage", {
+        configurable: true,
+        get() {
+          throw new DOMException("The operation is insecure.", "SecurityError");
+        },
+      });
+    });
+    const logins: string[] = [];
+    page.on("request", (request) => {
+      if (request.url().endsWith("/api/v1/auth/login/")) logins.push(request.url());
+    });
+    await signInWithForm(page, accounts.solo);
+    await expect(
+      page.getByRole("alert").filter({ hasText: "AEMS can't sign you in in this browser" }),
+    ).toBeVisible();
+    await expect(page.getByLabel("Password", { exact: true })).toHaveValue("");
+    expect(logins).toEqual([]);
+    expect((await context.cookies()).some((cookie) => cookie.name === "aems_refresh")).toBe(false);
+    await expectAccessible(page, "sign-in storage unavailable");
+  });
+
+  for (const theme of ["light", "dark"] as const) {
+    test(`the storage and account-switched messages are accessible (${theme})`, async ({
+      page,
+      accounts,
+    }) => {
+      await useTheme(page, theme);
+      await page.addInitScript(() => {
+        Object.defineProperty(window, "sessionStorage", {
+          configurable: true,
+          get() {
+            throw new DOMException("The operation is insecure.", "SecurityError");
+          },
+        });
+      });
+      const refreshes: string[] = [];
+      page.on("request", (request) => {
+        if (request.url().endsWith("/api/v1/auth/token/refresh/")) refreshes.push(request.url());
+      });
+      // A signed-in page cannot tell whether this tab has just signed in: it restores nothing.
+      await page.goto(lakesidePath());
+      await expect(page.getByText("AEMS is unavailable")).toBeVisible();
+      await expect(page.getByText(/blocking the site storage AEMS needs/)).toBeVisible();
+      expect(refreshes).toEqual([]);
+      await expectAccessible(page, `session storage unavailable ${theme}`);
+      await signInWithForm(page, accounts.solo);
+      await expect(
+        page.getByRole("alert").filter({ hasText: "AEMS can't sign you in in this browser" }),
+      ).toBeVisible();
+      await expectAccessible(page, `sign-in storage unavailable ${theme}`);
+      await page.goto("/signed-out?reason=switched");
+      await expect(page.getByText(/Another account signed in to AEMS/)).toBeVisible();
+      await expectAccessible(page, `signed out, account switched ${theme}`);
+    });
+  }
+
   test("signs in through the form and returns to the page the session ended on", async ({
     page,
   }, testInfo) => {
@@ -413,19 +477,41 @@ test.describe("simultaneous sign-ins (L7)", () => {
   // completed and that tab shows its organization. Only then does the first tab restore its
   // session, from the cookie the second sign-in left. Nothing is mocked: real logins, real cookie,
   // real refresh and /auth/me/.
-  for (const order of ["X first, then Y", "Y first, then X"] as const) {
-    test(`the tab whose sign-in lost the shared cookie refuses the other account (${order})`, async ({
+  //
+  // The first tab's move happens in one of three ways: the usual in-app navigation; or Next.js's
+  // own fallback to a full page load (a real document navigation, which discards every module's
+  // memory) because its router request for the page failed with a server error, or failed at the
+  // network. The held router request is answered that way; the page load itself is real.
+  const navigations = {
+    "in-app navigation": "continue",
+    "full page load after a failed router request": "server-error",
+    "full page load after a router network failure": "network-error",
+  } as const;
+  // X is a Lakeside University member, Y a Northwind Academy member, from accounts seeded for these
+  // tests only (each case signs in up to three times); the cases alternate between the lane's two
+  // accounts of each, so none exceeds its sign-in limit, retries included.
+  const cases = [
+    ["X first, then Y", "in-app navigation"],
+    ["Y first, then X", "in-app navigation"],
+    ["X first, then Y", "full page load after a failed router request"],
+    ["Y first, then X", "full page load after a failed router request"],
+    ["Y first, then X", "full page load after a router network failure"],
+  ] as const;
+  for (const [index, [order, navigation]] of cases.entries()) {
+    const routerRequest = navigations[navigation];
+    const fullPageLoad = routerRequest !== "continue";
+    test(`the tab whose sign-in lost the shared cookie refuses the other account (${order}, ${navigation})`, async ({
       context,
       page,
-      accounts,
-    }) => {
+    }, testInfo) => {
+      const lane = seed().lanes[laneFor(testInfo.project.name)];
       const lakeside = {
-        account: accounts.solo,
+        account: lane.simultaneous.lakeside[index % 2]!,
         path: lakesidePath(),
         name: "Lakeside University",
       };
       const northwind = {
-        account: accounts.viewer,
+        account: lane.simultaneous.northwind[index % 2]!,
         path: `/o/${seed().organizations.northwind.id}`,
         name: "Northwind Academy",
       };
@@ -468,12 +554,25 @@ test.describe("simultaneous sign-ins (L7)", () => {
       const released = new Promise<void>((resolve) => {
         release = resolve;
       });
+      const documentLoads: string[] = [];
+      first.page.on("request", (request) => {
+        if (request.isNavigationRequest() && request.frame() === first.page.mainFrame()) {
+          documentLoads.push(new URL(request.url()).pathname);
+        }
+      });
       await first.page.route(
         (url) => url.pathname === first.path,
         async (route) => {
           held();
           await released;
-          await route.continue();
+          const isRouterRequest = route.request().headers()["rsc"] === "1";
+          if (isRouterRequest && routerRequest === "server-error") {
+            await route.fulfill({ status: 500, contentType: "text/plain", body: "unavailable" });
+          } else if (isRouterRequest && routerRequest === "network-error") {
+            await route.abort("connectionreset");
+          } else {
+            await route.continue();
+          }
         },
       );
 
@@ -481,9 +580,25 @@ test.describe("simultaneous sign-ins (L7)", () => {
       await second.page.goto(`/sign-in?${new URLSearchParams({ next: second.path })}`);
       const firstLogin = first.page.waitForResponse((r) => r.url().endsWith("/api/v1/auth/login/"));
       await signInWithForm(first.page, first.account, "");
-      expect((await firstLogin).status()).toBe(200);
+      const firstLoginResponse = await firstLogin;
+      expect(firstLoginResponse.status()).toBe(200);
+      const firstUserId = ((await firstLoginResponse.json()) as { user: { id: string } }).user.id;
       await reachedPage;
       const requestsBefore = requestsOfFirst.length;
+      // The sign-in left its expectation in this tab's sessionStorage: the user id alone (no
+      // token), so that a full page load cannot lose it.
+      const record = await first.page.evaluate(() =>
+        window.sessionStorage.getItem("aems.expectedSignIn"),
+      );
+      const parsed = JSON.parse(record ?? "null") as Record<string, unknown>;
+      expect(Object.keys(parsed).sort()).toEqual(["attempt", "createdAt", "userId", "v"]);
+      expect(parsed.userId).toBe(firstUserId);
+      expect(record).not.toContain(".");
+      // Marks this document: a full page load discards it with every module's memory.
+      await first.page.evaluate(() => {
+        (window as unknown as { __signInDocument: boolean }).__signInDocument = true;
+      });
+      const documentLoadsBefore = documentLoads.length;
 
       const secondLogin = second.page.waitForResponse((r) =>
         r.url().endsWith("/api/v1/auth/login/"),
@@ -513,6 +628,20 @@ test.describe("simultaneous sign-ins (L7)", () => {
         first.page.getByRole("heading", { level: 1, name: "You're signed out" }),
       ).toBeVisible();
       await expect(first.page.getByText(/Another account signed in to AEMS/)).toBeVisible();
+      if (fullPageLoad) {
+        // The page really was loaded afresh: a document request for the signed-in page, and the
+        // sign-in's document (and its module memory) is gone.
+        expect(documentLoads.slice(documentLoadsBefore)).toContain(first.path);
+      }
+      expect(
+        await first.page.evaluate(
+          () => (window as unknown as { __signInDocument?: boolean }).__signInDocument ?? false,
+        ),
+      ).toBe(!fullPageLoad);
+      // The expectation was used up.
+      expect(
+        await first.page.evaluate(() => window.sessionStorage.getItem("aems.expectedSignIn")),
+      ).toBe(null);
       // Nothing of the second account was ever shown, and no protected data was requested: only
       // the session restore and the identity check.
       expect(

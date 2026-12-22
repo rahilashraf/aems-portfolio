@@ -26,6 +26,12 @@ export const LANES = ["desktop", "mobile", "webkit", "proxy"] as const;
  * Sign-in and sign-out share one (neither changes the account). The proxy lane has no browser.
  */
 export const ACCOUNT_TESTS = ["signin", "password", "reset", "sessions"] as const;
+/**
+ * The simultaneous sign-in tests (L7) sign two accounts in several times per lane, more than the
+ * shared personas' per-account sign-in limits allow alongside the other tests, so they get their
+ * own: two Lakeside University members and two Northwind Academy members per browser lane.
+ */
+const SIMULTANEOUS_ACCOUNTS = 2;
 /** The chooser lists 12 organizations per page; "many" belongs to more, so pagination is real. */
 const MANY_ORGANIZATIONS = 14;
 
@@ -223,6 +229,7 @@ async function main() {
     viewer: Account[];
     solo: Account[];
     account: Record<string, Account[]>;
+    simultaneous: { lakeside: Account[]; northwind: Account[] };
   };
   const lanes: Record<string, LaneAccounts> = {};
   const invite = (orgId: string, token: string, email: string, roles: string[]) =>
@@ -231,7 +238,13 @@ async function main() {
       body: { email, role_ids: roles },
     });
   for (const lane of LANES) {
-    const personas: LaneAccounts = { multi: [], viewer: [], solo: [], account: {} };
+    const personas: LaneAccounts = {
+      multi: [],
+      viewer: [],
+      solo: [],
+      account: {},
+      simultaneous: { lakeside: [], northwind: [] },
+    };
     for (const index of [1, 2]) {
       const multi = account(`multi${index}.${lane}`, "Alan Turing");
       const viewer = account(`viewer${index}.${lane}`, "Mary Jackson");
@@ -251,11 +264,23 @@ async function main() {
         await invite(lakeside, tokenB, owner.email, [rolesB.member!]);
       }
     }
+    for (let index = 1; lane !== "proxy" && index <= SIMULTANEOUS_ACCOUNTS; index += 1) {
+      const lakesideMember = account(`simultaneous-l${index}.${lane}`, "Annie Easley");
+      const northwindMember = account(`simultaneous-n${index}.${lane}`, "Evelyn Granville");
+      personas.simultaneous.lakeside.push(lakesideMember);
+      personas.simultaneous.northwind.push(northwindMember);
+      await invite(lakeside, tokenB, lakesideMember.email, [rolesB.member!]);
+      await invite(northwind, tokenA, northwindMember.email, [String(observer.id)]);
+    }
     lanes[lane] = personas;
   }
   await deliver();
   const everyone = (key: "multi" | "viewer" | "solo") => LANES.flatMap((lane) => lanes[lane]![key]);
-  const accountOwners = LANES.flatMap((lane) => Object.values(lanes[lane]!.account).flat());
+  const accountOwners = LANES.flatMap((lane) => [
+    ...Object.values(lanes[lane]!.account).flat(),
+    ...lanes[lane]!.simultaneous.lakeside,
+    ...lanes[lane]!.simultaneous.northwind,
+  ]);
   for (const person of [
     ...everyone("multi"),
     ...everyone("viewer"),

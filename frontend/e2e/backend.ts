@@ -48,7 +48,14 @@ interface SeedState {
     campuses: string[];
   };
   accounts: { platform: Account; ownerA: Account; ownerB: Account; many: Account };
-  lanes: Record<Lane, Personas<Account[]> & { account: Record<AccountTest, Account[]> }>;
+  lanes: Record<
+    Lane,
+    Personas<Account[]> & {
+      account: Record<AccountTest, Account[]>;
+      /** Dedicated to the simultaneous sign-in tests (L7); none in the proxy lane. */
+      simultaneous: { lakeside: Account[]; northwind: Account[] };
+    }
+  >;
 }
 
 /** Tests that change an account (password, sessions) get a dedicated account (stack/seed.ts). */
