@@ -8,8 +8,9 @@ security-relevant background commands, and the known limitations.
 
 > **Status.** Phase 1 (backend foundation) has been implemented and reviewed in eight batches. The
 > Phase 1 frontend (FE-1A shell, FE-1B API integration and session foundation) connects to it
-> through a same-origin proxy; R1b adds the sign-in, sign-out, password and session pages. Security requirements
-> for the redesigned product (question banks, exams, scans, results) are in
+> through a same-origin proxy; R1a adds the PostgreSQL row-level security foundation for future
+> product tables and R1b adds the sign-in, sign-out, password and session pages. Security
+> requirements for the redesigned product (question banks, exams, scans, results) are in
 > [docs/redesign/security-and-tenancy.md](docs/redesign/security-and-tenancy.md).
 > AEMS has **not** been deployed, penetration-tested by a third party or certified against any
 > standard. Passing the automated checks described here is evidence of the implemented controls,
@@ -134,8 +135,9 @@ enforced in the backend and, where possible, again in the database.
     navigation (failed router request, deployment change, server request) cannot lose it. It is
     honoured for five minutes, removed once the restore settles and on sign-out, and is not a
     credential: it can only make a tab refuse a session. If the tab's storage is unavailable the
-    sign-in is not started, or the new session is revoked, and a restore that cannot read it
-    stops with an error (ADR-0020, "Full page loads between sign-in and restore").
+    sign-in is not started, or revocation of the new session is attempted (best effort), and a
+    restore that cannot read it stops with an error (ADR-0020, "Full page loads between sign-in
+    and restore").
   - A reset link survives in-page navigation (the skip link's `#main`, other fragments and
     StrictMode effect replays); only a new reset fragment replaces or invalidates it.
   - The reset `uid` and token are read from the URL fragment, removed from the address bar,
@@ -426,7 +428,10 @@ Approved decisions retained from Batch 7:
 
 ## Known security limitations
 
-These are deliberate Phase 1 scope limits or residual risks, not open defects:
+These are deliberate Phase 1 scope limits or residual risks, not open defects. Low-severity
+maintenance items and review follow-ups are tracked in the
+[maintenance backlog](docs/maintenance-backlog.md); report suspected vulnerabilities privately as
+described above, never in that file or a public issue.
 
 | Limitation | Notes |
 |---|---|

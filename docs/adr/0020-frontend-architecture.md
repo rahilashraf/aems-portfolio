@@ -1,6 +1,7 @@
 # ADR-0020: Frontend architecture (Phase 1 Frontend)
 
-- **Status:** Part 1 (FE-1A) accepted (merged in PR #11); Part 2 (FE-1B) accepted pending review
+- **Status:** Part 1 (FE-1A) accepted (merged in PR #11); Part 2 (FE-1B) accepted (merged in
+  PR #12); Part 3 (R1b account UI) accepted (merged in PR #22)
 - **Date:** 2026-11-26 (Part 1), 2026-11-28 (Part 2)
 
 ## Context
@@ -647,12 +648,13 @@ credentials could come up as Y.
   still checks it. Malformed records (not JSON, wrong version, bad attempt id, missing fields) are
   removed and ignored.
 - Storage failures fail closed: if storage cannot be written, the sign-in is not sent ("AEMS can't
-  sign you in in this browser"); if the record cannot be written after a successful login, that
-  new session is revoked at once by its own bearer token (`credentials: "omit"`, as in M1) and the
-  same message shown; if a bootstrap without an in-memory expectation cannot read storage, it
-  requests nothing and shows a retryable error naming blocked site data, rather than restore a
-  session it cannot check. Where storage is blocked, cookies normally are too, so no working
-  session is lost by this.
+  sign you in in this browser"); if the record cannot be written after a successful login, AEMS
+  attempts at once to revoke that new session by its own bearer token (`credentials: "omit"`, as
+  in M1) and shows the same message. Revocation is best effort: if that request fails, the session
+  is not ended by this step and stays valid until it expires or is revoked another way. If a
+  bootstrap without an in-memory expectation cannot read storage, it requests nothing and shows a
+  retryable error naming blocked site data, rather than restore a session it cannot check. Where
+  storage is blocked, cookies normally are too, so no working session is lost by this.
 - Browser behaviour: `sessionStorage` is per tab and per origin; it survives reloads and full page
   loads in the same tab, and is cleared when the tab closes. Browsers copy it into a tab opened
   from this one with an opener, or a duplicated tab; such a copy is checked like the original (it
@@ -663,10 +665,12 @@ credentials could come up as Y.
   than five minutes and then reloaded) no longer constrains the restore, which then binds to the
   cookie's user and shows that user's identity, as a new tab does. One browser profile still has
   one refresh cookie (above).
-- Evidence: the real-backend browser test runs both orders with the usual in-app navigation and
-  with a genuine full page load triggered by Next.js's own fallback (the held router request is
-  answered with a server error, or fails at the network; the document load is real). The full
-  page load cases fail on the module-memory implementation (`8218d8c`) and pass with this one.
+- Evidence: the real-backend browser test runs both completion orders with the usual in-app
+  navigation and both orders with a genuine full page load triggered by Next.js's own fallback
+  after the held router request is answered with a server error. The fallback after a router
+  request that fails at the network is covered in one order only ("Y first, then X"). In every
+  full-page case the document load is real. The full page load cases fail on the module-memory
+  implementation (`8218d8c`) and pass with this one.
   Another browser test blocks `sessionStorage` and checks that no login is sent.
 
 ### Password reset
@@ -744,6 +748,18 @@ credentials could come up as Y.
 - Product rename and metadata (R1c); R2 and later features.
 - Revoking a single other session (the API exists; the approved scope is "sign out other sessions").
 - MFA, SSO and self-service registration.
+
+### R1c: product name in metadata
+
+- The root layout's metadata description is "Automated Examination & Marking System"
+  (ADR-0021). The title (`AEMS`, template `%s · AEMS`), application name, `noindex` policy and
+  CSP nonce handling are unchanged.
+- `e2e/production.spec.ts` checks the rendered head of the production build (description,
+  application name and the title template) in every browser project. Route files are tested in
+  the browser rather than in unit tests, as for the rest of `src/app`.
+- Other end-to-end specs keep establishing their signed-in state through the API helper
+  (`e2e/backend.ts`), while the sign-in form itself is tested in `e2e/account.spec.ts`; see the
+  R1 integration note in the [development roadmap](../redesign/development-roadmap.md).
 
 ## Alternatives considered
 
