@@ -53,6 +53,23 @@ test("pages carry the security headers, a per-response CSP nonce and no indexing
   expect(await (await page.request.get("/robots.txt")).text()).toContain("Disallow: /");
 });
 
+test("pages carry the product metadata (R1c, ADR-0021)", async ({ page }) => {
+  // The rendered head of the production build: product description, application name and the
+  // "%s · AEMS" title template. The product name is "AEMS — Automated Examination & Marking System".
+  for (const [path, title] of [
+    ["/signed-out", "Signed out · AEMS"],
+    ["/sign-in", "Sign in · AEMS"],
+  ] as const) {
+    await page.goto(path);
+    await expect(page).toHaveTitle(title);
+    await expect(page.locator('meta[name="description"]')).toHaveAttribute(
+      "content",
+      "Automated Examination & Marking System",
+    );
+    await expect(page.locator('meta[name="application-name"]')).toHaveAttribute("content", "AEMS");
+  }
+});
+
 test("unknown pages render the accessible not-found page", async ({ page }) => {
   const response = await page.goto("/no-such-page");
   expect(response?.status()).toBe(404);

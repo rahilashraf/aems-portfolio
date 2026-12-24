@@ -2,7 +2,7 @@
   "name": "aems-frontend",
   "version": "0.1.0",
   "private": true,
-  "description": "AEMS web application (Next.js). Phase 1 Frontend, FE-1A: foundation and application shell.",
+  "description": "AEMS — Automated Examination & Marking System: web application (Next.js).",
   "license": "UNLICENSED",
   "packageManager": "pnpm@10.28.0",
   "engines": {
