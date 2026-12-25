@@ -26,14 +26,17 @@ prefix. The same number in two rounds means two different findings.
 | `FR` | Final independent review of R1b at its approved head (pull request #22) |
 | `INF` | Test and CI infrastructure, found during R1b |
 | `R1C` | Local verification of R1c |
+| `DEP` | Dependency audit (`pnpm audit`, `pip-audit`) |
 
 Severity uses Critical, High, Medium, Low and Info. Classes: **defect** (should be fixed),
 **test** (test quality or determinism), **docs**, **hardening** (no known exploit; reduces risk
 or improves robustness), **verification gap** (behaviour not yet confirmed by a test),
-**accepted** (deliberate limitation) and **re-triage** (original description not available).
+**accepted** (deliberate limitation), **dependency** (an advisory in a third-party package) and
+**re-triage** (original description not available).
 
 Proposed batches: **M-A**, an R1 maintenance batch (frontend and tests); **M-B**, a backend
-batch that needs an API contract decision; **INF**, test infrastructure.
+batch that needs an API contract decision; **INF**, test infrastructure; **DEP**, a separately
+authorized dependency update.
 
 ## Open items
 
@@ -65,6 +68,7 @@ batch that needs an API contract decision; **INF**, test infrastructure.
 | FR-V1 | — | Back/forward-cache restores and duplicated-tab `sessionStorage` copies are not exercised in a real browser | verification gap | FR | None | M-A |
 | R1C-1 | Low | After an in-app sign-out, the screen-reader route announcement can keep the previous page's title (the user's own organization) instead of announcing the signed-out page; timing-dependent, and one WebKit sign-out browser test fails intermittently because of it | defect | R1C | None | M-A |
 | R1C-2 | Info | Six redesign documents (`docs/redesign/`) still show the status "Proposed (Phase R0, pending review)" although Phase R0 was approved (pull request #13) | docs | R1C review | None | M-A |
+| DEP-1 | Low | A development-only linting dependency (`minimatch`, through `eslint-config-next`) has a published Low-severity advisory, GHSA-3924-r96c-gp9w. It is not in the production dependency tree, and it is below both CI audit thresholds (production dependencies: moderate and above; all dependencies: high and above). Dependabot pull request #24 (development tooling) updates it to a patched version (checked by auditing that pull request's lockfile only; #24 itself has not been reviewed); #23 (runtime) does not change it | dependency | `pnpm audit` (R1c) | Review and merge of #24, which needs its own authorization | DEP |
 | INF-1 | Low | End-to-end stack start-up race: the backend can start before database grants are complete, making a CI browser run fail before any test runs | defect | INF | Authorization to change `e2e/stack/stack.sh` | INF |
 
 ## Accepted limitations
