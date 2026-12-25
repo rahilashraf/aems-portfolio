@@ -200,7 +200,7 @@ API_DOCS_ENABLED: bool = env.bool("DJANGO_API_DOCS_ENABLED", default=False)
 SPECTACULAR_SETTINGS: dict[str, Any] = {
     "TITLE": "AEMS API",
     "DESCRIPTION": (
-        "Assessment & Examination Management System REST API. "
+        "Automated Examination & Marking System REST API. "
         "Errors use RFC 9457 Problem Details (`application/problem+json`)."
     ),
     "VERSION": "v1",

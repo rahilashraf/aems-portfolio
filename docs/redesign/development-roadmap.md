@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| **Status** | Proposed (Phase R0, pending review) |
+| **Status** | Accepted with Phase R0 ([ADR-0021](../adr/0021-product-redesign-automated-examination-and-marking.md), merged in PR #13). Phase status notes are added as phases progress |
 | **Replaces** | The forward-looking parts of the [Phase 1 plan](../phase-1-plan.md) ("Phase 2" and later). The Phase 1 record itself is unchanged |
 | **Related** | [Requirements](product-requirements.md) · [Architecture](architecture.md) · [Domain model](domain-model.md) · [OMR design](omr-design.md) · [Security](security-and-tenancy.md) · [Scope](scope-and-migration.md) |
 
@@ -88,6 +88,14 @@ Backend ─▶ Frontend ─▶ Integration and testing ─▶ Independent review
 - **R1b status (2026-12-12):** the account UI below (except product name in metadata, which is
   R1c) is implemented as a draft pull request awaiting review, with no backend change. See
   [ADR-0020](../adr/0020-frontend-architecture.md) part 3. R1c has not started.
+- **R1b status (2026-12-22):** corrected after independent security reviews and merged (pull
+  request #22).
+- **R1c status (2026-12-23):** the product rename (backend description strings, regenerated
+  OpenAPI document, frontend metadata) and the R1 integration close-out (the interpretation
+  under *Integration* below) are implemented and submitted as a draft pull request. It awaits CI,
+  an independent review and merge authorization; R1c is not complete until it is merged.
+- **R1 phase status:** R1 is **not yet approved**. After R1c is merged, R1 needs the independent
+  review and owner approval in its *Gate* below. R2 has not started and is not authorized.
 - If adopted:
   - a transaction-scoped tenant context: a dispatch-level request boundary for protected views
     (not middleware; ADR-0022 §5.1) and a worker helper;
@@ -112,6 +120,19 @@ Backend ─▶ Frontend ─▶ Integration and testing ─▶ Independent review
 **Integration:**
 - The real-backend E2E suite signs in through the UI instead of the API helper.
 - Mailpit-driven password reset E2E.
+- **Interpretation (owner decision D1, R1c, 2026-12-23).** The two items above are met by the
+  real-backend account suite delivered in R1b (`frontend/e2e/account.spec.ts`), which signs in
+  through the sign-in form and resets a password through the e-mail delivered to Mailpit, in
+  desktop Chromium, mobile Chromium and desktop WebKit. Two kinds of test are distinguished:
+  - **Testing authentication itself** (the sign-in form, sign-out, password reset and change,
+    sessions) goes through the UI against the real backend.
+  - **Establishing a signed-in precondition for an unrelated feature** (organizations, the
+    session lifecycle, CSRF, security headers, screenshots) keeps using the API helper
+    (`signIn` in `frontend/e2e/backend.ts`), which performs the same login request as the form.
+    Driving the form there would test nothing new, slow the suite and spend the per-account
+    login rate limit.
+
+  The other specs are therefore deliberately not converted to UI sign-in.
 
 **Security:**
 - RLS proof tests (filters removed and the database still isolates).
@@ -410,7 +431,7 @@ high-severity findings.
 
 | Phase | Decisions (see the linked documents) |
 |---|---|
-| R1 | RLS option A, B or C (security §2) |
+| R1 | RLS option A, B or C (security §2). Resolved: Option B, [ADR-0022](../adr/0022-postgresql-row-level-security.md) |
 | R2 | D-1 topic structure; D-2 bank visibility; A-8 exam visibility; seeding the Teacher role; edit concurrency |
 | R3 | A-2 PDF library; **D-3 key amendment (decision gate)**; D-5 marks; O-1 paper size; O-2 bubble geometry; O-3 student-number length |
 | R4 | A-3 storage; A-4 upload limits; A-5 rasterizer; D-4 per-sheet serials; D-6 detection history; O-5 thresholds; O-7 accuracy targets |

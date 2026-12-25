@@ -27,9 +27,9 @@
  * there is no timer. Within one page load the in-memory copy is used and does not expire, so
  * retrying a bootstrap that failed (network, server) still checks it.
  *
- * Storage failures fail closed: a sign-in does not start unless the record can be written (and a
- * login whose record then cannot be written is revoked), and a bootstrap that cannot read storage
- * reports an error instead of restoring an unchecked session.
+ * Storage failures fail closed: a sign-in does not start unless the record can be written (and for
+ * a login whose record then cannot be written, revocation is attempted, best effort), and a
+ * bootstrap that cannot read storage reports an error instead of restoring an unchecked session.
  */
 
 const STORAGE_KEY = "aems.expectedSignIn";

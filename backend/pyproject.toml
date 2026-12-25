@@ -1,7 +1,7 @@
 [project]
 name = "aems-backend"
 version = "0.1.0"
-description = "AEMS — Assessment & Examination Management System (backend)"
+description = "AEMS — Automated Examination & Marking System (backend)"
 readme = "../README.md"
 requires-python = ">=3.13,<3.14"
 # All rights reserved; see ../LICENSE. A PEP 639 custom "LicenseRef-" identifier is used because

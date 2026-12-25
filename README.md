@@ -19,11 +19,15 @@ roles and permissions.
 > - FE-1A: frontend shell;
 > - FE-1B: secure API integration and session foundation.
 >
-> The product has been redesigned ([ADR-0021](docs/adr/0021-product-redesign-automated-examination-and-marking.md)),
-> and **Phase R0** (product redesign and architecture documentation) is in review. No
-> examination, scanning or marking feature is implemented yet. See the
-> [development roadmap](docs/redesign/development-roadmap.md) and the
-> [Architecture Decision Records](docs/adr/README.md).
+> The product has been redesigned ([ADR-0021](docs/adr/0021-product-redesign-automated-examination-and-marking.md));
+> **Phase R0** (product redesign and architecture documentation) is approved. In **Phase R1**,
+> R1a (PostgreSQL row-level security, [ADR-0022](docs/adr/0022-postgresql-row-level-security.md))
+> and R1b (sign-in, sign-out, password and session UI) are merged; R1c (product rename and
+> integration close-out) is in review. R1 as a whole still needs its independent review and owner
+> approval, and R2 has not started. No examination, scanning or marking feature is implemented
+> yet. See the [development roadmap](docs/redesign/development-roadmap.md), the
+> [Architecture Decision Records](docs/adr/README.md) and the
+> [maintenance backlog](docs/maintenance-backlog.md).
 
 ## Product direction
 
@@ -578,7 +582,7 @@ Tailwind CSS, shadcn/ui on Radix, TanStack Query).
   - an in-memory session with renewal coordinated across tabs;
   - the organization chooser and a read-only organization overview;
   - a nonce-based CSP.
-- **R1** (formerly FE-2) adds sign-in, sign-out and password management.
+- **R1b** (formerly FE-2) adds sign-in, sign-out, password reset and change, and the session list.
 
 Architecture: [ADR-0020](docs/adr/0020-frontend-architecture.md). Commands: `make fe-install`,
 `make fe-dev`, `make fe-qa`, `make fe-browser`.

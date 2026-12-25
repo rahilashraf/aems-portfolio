@@ -2,8 +2,8 @@ openapi: 3.0.3
 info:
   title: AEMS API
   version: v1
-  description: Assessment & Examination Management System REST API. Errors use RFC
-    9457 Problem Details (`application/problem+json`).
+  description: Automated Examination & Marking System REST API. Errors use RFC 9457
+    Problem Details (`application/problem+json`).
 paths:
   /api/v1/:
     get:

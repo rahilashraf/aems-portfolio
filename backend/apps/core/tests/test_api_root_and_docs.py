@@ -72,6 +72,15 @@ class TestSchema:
         assert schema["info"]["title"] == "AEMS API"
         assert schema["info"]["version"] == "v1"
 
+    def test_product_description(self, schema: dict[str, Any]) -> None:
+        # ADR-0021: the product is the Automated Examination & Marking System; the error-contract
+        # sentence is unchanged.
+        assert schema["info"]["description"] == (
+            "Automated Examination & Marking System REST API. "
+            "Errors use RFC 9457 Problem Details (`application/problem+json`)."
+        )
+        assert "Assessment" not in schema["info"]["description"]
+
     def test_only_versioned_api_paths(self, schema: dict[str, Any]) -> None:
         assert "/api/v1/" in schema["paths"]
         assert all(path.startswith("/api/v1/") for path in schema["paths"])

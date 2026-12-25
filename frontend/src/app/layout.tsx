@@ -17,7 +17,7 @@ const geistMono = Geist_Mono({
 
 export const metadata: Metadata = {
   title: { default: "AEMS", template: "%s · AEMS" },
-  description: "Assessment & Examination Management System",
+  description: "Automated Examination & Marking System",
   applicationName: "AEMS",
   // A private administrative application: never indexed.
   robots: { index: false, follow: false, nocache: true },
